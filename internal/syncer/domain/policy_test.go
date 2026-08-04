@@ -105,7 +105,36 @@ func TestPolicyLoader_ConflictingSourcesAndDuplicateRuleIDsFailClosed(t *testing
 			t.Fatal(err)
 		}
 	}
-	if _, err := LoadPolicy("", root); err == nil {
+	_, err := LoadPolicy("", root)
+	if err == nil {
 		t.Fatal("重複 rule id 應失敗")
+	}
+	for _, want := range []string{"02.yaml webhook_rules[1]", "01.yaml webhook_rules[0]"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, want substring %q", err, want)
+		}
+	}
+}
+
+func TestPolicyLoader_ErrorIncludesLocationWithoutResourceValues(t *testing.T) {
+	const sensitiveMarker = "customer-production-secret-path"
+	root := t.TempDir()
+	file := filepath.Join(root, "invalid.yaml")
+	content := "version: v1\nwebhook_rules:\n  - id: invalid\n    namespaces: [team-a]\n    resources:\n      - backend: unsupported\n        path_prefixes: [" + sensitiveMarker + "]\n"
+	if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := LoadPolicy(file, "")
+	if err == nil {
+		t.Fatal("無效 backend 應驗證失敗")
+	}
+	for _, want := range []string{"invalid.yaml", "webhook_rules[0]", "invalid backend"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, want substring %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), sensitiveMarker) {
+		t.Fatalf("error 不得包含 policy resource value: %q", err)
 	}
 }

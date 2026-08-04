@@ -31,6 +31,7 @@ type Policy struct {
 	Version      string       `yaml:"version"`
 	WebhookRules []PolicyRule `yaml:"webhook_rules"`
 	SyncRules    []PolicyRule `yaml:"sync_rules"`
+	sourceFile   string
 }
 
 // PolicyRule 將 workload subject 對應至可使用的機密資源。
@@ -40,6 +41,7 @@ type PolicyRule struct {
 	NamespaceGlobs  []string       `yaml:"namespace_globs"`
 	ServiceAccounts []string       `yaml:"service_accounts"`
 	Resources       []ResourceRule `yaml:"resources"`
+	sourceFile      string
 }
 
 // ResourceRule 定義 backend、path 與 key 的允許範圍。
@@ -73,7 +75,7 @@ func LoadPolicy(policyFile, policyDir string) (*Policy, error) {
 	if policyFile != "" {
 		p, err := decodePolicyFile(policyFile)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("load %s: %w", filepath.Base(policyFile), err)
 		}
 		if err := p.Validate(); err != nil {
 			return nil, err
@@ -120,6 +122,7 @@ func loadPolicyDir(dir string) (*Policy, error) {
 		}
 		if merged.Version == "" {
 			merged.Version = p.Version
+			merged.sourceFile = p.sourceFile
 		} else if merged.Version != p.Version {
 			return nil, fmt.Errorf("policy version mismatch: %s", name)
 		}
@@ -152,51 +155,77 @@ func decodePolicyFile(path string) (policy *Policy, retErr error) {
 	if err := decoder.Decode(&extra); err != io.EOF {
 		return nil, fmt.Errorf("policy must contain exactly one YAML document")
 	}
+	p.sourceFile = filepath.Base(path)
+	for i := range p.WebhookRules {
+		p.WebhookRules[i].sourceFile = p.sourceFile
+	}
+	for i := range p.SyncRules {
+		p.SyncRules[i].sourceFile = p.sourceFile
+	}
 	return &p, nil
 }
 
 // Validate 驗證 policy schema 與所有規則的安全邊界。
 func (p *Policy) Validate() error {
 	if p == nil || p.Version != "v1" {
+		if p != nil && p.sourceFile != "" {
+			return fmt.Errorf("%s: policy version must be v1", p.sourceFile)
+		}
 		return fmt.Errorf("policy version must be v1")
 	}
-	seen := make(map[string]struct{})
-	for _, group := range [][]PolicyRule{p.WebhookRules, p.SyncRules} {
-		for _, rule := range group {
+	seen := make(map[string]string)
+	groups := []struct {
+		name  string
+		rules []PolicyRule
+	}{
+		{name: "webhook_rules", rules: p.WebhookRules},
+		{name: "sync_rules", rules: p.SyncRules},
+	}
+	for _, group := range groups {
+		for index, rule := range group.rules {
+			location := policyRuleLocation(rule, group.name, index)
 			if rule.ID == "" {
-				return fmt.Errorf("policy rule ID must not be empty")
+				return fmt.Errorf("%s: policy rule ID must not be empty", location)
 			}
-			if _, ok := seen[rule.ID]; ok {
-				return fmt.Errorf("duplicate policy rule ID: %s", rule.ID)
+			if firstLocation, ok := seen[rule.ID]; ok {
+				return fmt.Errorf("%s: duplicate policy rule ID %q; first defined at %s", location, rule.ID, firstLocation)
 			}
-			seen[rule.ID] = struct{}{}
+			seen[rule.ID] = location
 			if len(rule.Namespaces)+len(rule.NamespaceGlobs) == 0 {
-				return fmt.Errorf("rule %s must define a namespace", rule.ID)
+				return fmt.Errorf("%s (rule %q) must define a namespace", location, rule.ID)
 			}
 			for _, glob := range rule.NamespaceGlobs {
 				if glob == "" || strings.ContainsAny(glob, `/\\[]`) {
-					return fmt.Errorf("rule %s has an invalid namespace glob", rule.ID)
+					return fmt.Errorf("%s (rule %q) has an invalid namespace glob", location, rule.ID)
 				}
 			}
 			if len(rule.Resources) == 0 {
-				return fmt.Errorf("rule %s must define resources", rule.ID)
+				return fmt.Errorf("%s (rule %q) must define resources", location, rule.ID)
 			}
 			for _, resource := range rule.Resources {
 				if resource.Backend != "vault" && resource.Backend != "aws" {
-					return fmt.Errorf("rule %s has an invalid backend", rule.ID)
+					return fmt.Errorf("%s (rule %q) has an invalid backend", location, rule.ID)
 				}
 				if len(resource.PathPrefixes)+len(resource.PathPrefixTemplates) == 0 {
-					return fmt.Errorf("rule %s must define a path rule", rule.ID)
+					return fmt.Errorf("%s (rule %q) must define a path rule", location, rule.ID)
 				}
 				for _, tmpl := range resource.PathPrefixTemplates {
 					if strings.ReplaceAll(tmpl, "{{namespace}}", "") == tmpl || strings.Contains(strings.ReplaceAll(tmpl, "{{namespace}}", ""), "{{") {
-						return fmt.Errorf("rule %s has an invalid path template", rule.ID)
+						return fmt.Errorf("%s (rule %q) has an invalid path template", location, rule.ID)
 					}
 				}
 			}
 		}
 	}
 	return nil
+}
+
+func policyRuleLocation(rule PolicyRule, group string, index int) string {
+	location := fmt.Sprintf("%s[%d]", group, index)
+	if rule.sourceFile == "" {
+		return location
+	}
+	return rule.sourceFile + " " + location
 }
 
 // AuthorizeWebhook 依 namespace、ServiceAccount 與 resource rule 判斷 Webhook 存取。
