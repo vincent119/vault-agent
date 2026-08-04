@@ -65,10 +65,10 @@ func NewPolicyAuthorizer(policy *Policy) *PolicyAuthorizer { return &PolicyAutho
 // LoadPolicy 從互斥的單檔或目錄來源載入並完整驗證 policy。
 func LoadPolicy(policyFile, policyDir string) (*Policy, error) {
 	if policyFile != "" && policyDir != "" {
-		return nil, fmt.Errorf("policy_file 與 policy_dir 不得同時設定")
+		return nil, fmt.Errorf("policy_file and policy_dir are mutually exclusive")
 	}
 	if policyFile == "" && policyDir == "" {
-		return nil, fmt.Errorf("未設定 policy 來源")
+		return nil, fmt.Errorf("policy source is not configured")
 	}
 	if policyFile != "" {
 		p, err := decodePolicyFile(policyFile)
@@ -86,11 +86,11 @@ func LoadPolicy(policyFile, policyDir string) (*Policy, error) {
 func loadPolicyDir(dir string) (*Policy, error) {
 	root, err := filepath.EvalSymlinks(dir)
 	if err != nil {
-		return nil, fmt.Errorf("解析 policy 目錄: %w", err)
+		return nil, fmt.Errorf("resolve policy directory: %w", err)
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return nil, fmt.Errorf("讀取 policy 目錄: %w", err)
+		return nil, fmt.Errorf("read policy directory: %w", err)
 	}
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -101,27 +101,27 @@ func loadPolicyDir(dir string) (*Policy, error) {
 	}
 	sort.Strings(names)
 	if len(names) == 0 {
-		return nil, fmt.Errorf("policy 目錄沒有 YAML 檔案")
+		return nil, fmt.Errorf("policy directory contains no YAML files")
 	}
 
 	merged := &Policy{}
 	for _, name := range names {
 		candidate, err := filepath.EvalSymlinks(filepath.Join(root, name))
 		if err != nil {
-			return nil, fmt.Errorf("解析 policy 檔案 %s: %w", name, err)
+			return nil, fmt.Errorf("resolve policy file %s: %w", name, err)
 		}
 		rel, err := filepath.Rel(root, candidate)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return nil, fmt.Errorf("policy 檔案 %s 指向目錄外部", name)
+			return nil, fmt.Errorf("policy file %s points outside policy directory", name)
 		}
 		p, err := decodePolicyFile(candidate)
 		if err != nil {
-			return nil, fmt.Errorf("載入 %s: %w", name, err)
+			return nil, fmt.Errorf("load %s: %w", name, err)
 		}
 		if merged.Version == "" {
 			merged.Version = p.Version
 		} else if merged.Version != p.Version {
-			return nil, fmt.Errorf("policy 版本不一致: %s", name)
+			return nil, fmt.Errorf("policy version mismatch: %s", name)
 		}
 		merged.WebhookRules = append(merged.WebhookRules, p.WebhookRules...)
 		merged.SyncRules = append(merged.SyncRules, p.SyncRules...)
@@ -135,22 +135,22 @@ func loadPolicyDir(dir string) (*Policy, error) {
 func decodePolicyFile(path string) (policy *Policy, retErr error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("開啟 policy: %w", err)
+		return nil, fmt.Errorf("open policy: %w", err)
 	}
 	defer func() {
 		if err := f.Close(); err != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("關閉 policy: %w", err))
+			retErr = errors.Join(retErr, fmt.Errorf("close policy: %w", err))
 		}
 	}()
 	decoder := yaml.NewDecoder(f)
 	decoder.KnownFields(true)
 	var p Policy
 	if err := decoder.Decode(&p); err != nil {
-		return nil, fmt.Errorf("解析 policy: %w", err)
+		return nil, fmt.Errorf("decode policy: %w", err)
 	}
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
-		return nil, fmt.Errorf("policy 只能包含一份 YAML 文件")
+		return nil, fmt.Errorf("policy must contain exactly one YAML document")
 	}
 	return &p, nil
 }
@@ -158,39 +158,39 @@ func decodePolicyFile(path string) (policy *Policy, retErr error) {
 // Validate 驗證 policy schema 與所有規則的安全邊界。
 func (p *Policy) Validate() error {
 	if p == nil || p.Version != "v1" {
-		return fmt.Errorf("policy version 必須為 v1")
+		return fmt.Errorf("policy version must be v1")
 	}
 	seen := make(map[string]struct{})
 	for _, group := range [][]PolicyRule{p.WebhookRules, p.SyncRules} {
 		for _, rule := range group {
 			if rule.ID == "" {
-				return fmt.Errorf("policy rule id 不得為空")
+				return fmt.Errorf("policy rule ID must not be empty")
 			}
 			if _, ok := seen[rule.ID]; ok {
-				return fmt.Errorf("policy rule id 重複: %s", rule.ID)
+				return fmt.Errorf("duplicate policy rule ID: %s", rule.ID)
 			}
 			seen[rule.ID] = struct{}{}
 			if len(rule.Namespaces)+len(rule.NamespaceGlobs) == 0 {
-				return fmt.Errorf("rule %s 必須設定 namespace", rule.ID)
+				return fmt.Errorf("rule %s must define a namespace", rule.ID)
 			}
 			for _, glob := range rule.NamespaceGlobs {
 				if glob == "" || strings.ContainsAny(glob, `/\\[]`) {
-					return fmt.Errorf("rule %s 的 namespace glob 無效", rule.ID)
+					return fmt.Errorf("rule %s has an invalid namespace glob", rule.ID)
 				}
 			}
 			if len(rule.Resources) == 0 {
-				return fmt.Errorf("rule %s 必須設定 resources", rule.ID)
+				return fmt.Errorf("rule %s must define resources", rule.ID)
 			}
 			for _, resource := range rule.Resources {
 				if resource.Backend != "vault" && resource.Backend != "aws" {
-					return fmt.Errorf("rule %s 的 backend 無效", rule.ID)
+					return fmt.Errorf("rule %s has an invalid backend", rule.ID)
 				}
 				if len(resource.PathPrefixes)+len(resource.PathPrefixTemplates) == 0 {
-					return fmt.Errorf("rule %s 必須設定 path 規則", rule.ID)
+					return fmt.Errorf("rule %s must define a path rule", rule.ID)
 				}
 				for _, tmpl := range resource.PathPrefixTemplates {
 					if strings.ReplaceAll(tmpl, "{{namespace}}", "") == tmpl || strings.Contains(strings.ReplaceAll(tmpl, "{{namespace}}", ""), "{{") {
-						return fmt.Errorf("rule %s 的 path template 無效", rule.ID)
+						return fmt.Errorf("rule %s has an invalid path template", rule.ID)
 					}
 				}
 			}

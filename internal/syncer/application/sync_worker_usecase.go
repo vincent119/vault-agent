@@ -1,6 +1,7 @@
 package application
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"time"
@@ -113,11 +114,11 @@ func (uc *SyncWorkerUseCase) syncSecret(ctx context.Context, secret *corev1.Secr
 	}
 	if uc.authorization.Enabled {
 		if uc.authorization.Authorizer == nil {
-			return fmt.Errorf("workload authorization 未正確初始化")
+			return fmt.Errorf("workload authorization is not initialized")
 		}
 		decision := uc.authorization.Authorizer.AuthorizeSync(secret.Namespace, *ref)
 		if !decision.Allowed {
-			return fmt.Errorf("workload 無權同步指定機密: %s", decision.Reason)
+			return fmt.Errorf("workload is not authorized to sync the requested secret: %s", decision.Reason)
 		}
 	}
 
@@ -139,26 +140,39 @@ func (uc *SyncWorkerUseCase) syncSecret(ctx context.Context, secret *corev1.Secr
 		return fetchErr
 	}
 
-	// 比對並更新 Secret.Data（僅在有差異時才 Update，避免不必要的 API 呼叫）
-	updated := false
-	if secret.Data == nil {
-		secret.Data = make(map[string][]byte)
-	}
-	for k, v := range data {
-		if string(secret.Data[k]) != v {
-			secret.Data[k] = []byte(v)
-			updated = true
-		}
-	}
-
-	if !updated {
+	// 遠端成功回傳的資料是受管 Secret.Data 的完整快照，
+	// 因此必須整體取代，才能將遠端已撤銷的 key 從 Kubernetes 移除。
+	desiredData := buildSecretData(data)
+	if secretDataEqual(secret.Data, desiredData) {
 		zlogger.DebugContext(ctx, "secret data unchanged, skipping update", zlogger.String("namespace", secret.Namespace), zlogger.String("name", secret.Name))
 		return nil
 	}
+	secret.Data = desiredData
 
 	zlogger.InfoContext(ctx, "updating secret",
 		zlogger.String("namespace", secret.Namespace),
 		zlogger.String("name", secret.Name),
 	)
 	return uc.k8s.UpdateSecret(ctx, secret)
+}
+
+func buildSecretData(data map[string]string) map[string][]byte {
+	desired := make(map[string][]byte, len(data))
+	for key, value := range data {
+		desired[key] = []byte(value)
+	}
+	return desired
+}
+
+func secretDataEqual(current, desired map[string][]byte) bool {
+	if len(current) != len(desired) {
+		return false
+	}
+	for key, desiredValue := range desired {
+		currentValue, ok := current[key]
+		if !ok || !bytes.Equal(currentValue, desiredValue) {
+			return false
+		}
+	}
+	return true
 }

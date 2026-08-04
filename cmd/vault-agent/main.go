@@ -122,12 +122,12 @@ func main() {
 	if cfg.Authorization.Enabled {
 		policy, err := domain.LoadPolicy(cfg.Authorization.PolicyFile, cfg.Authorization.PolicyDir)
 		if err != nil {
-			log.Fatal("載入 workload policy 失敗", zap.Error(err))
+			log.Fatal("failed to load workload policy", zap.Error(err))
 		}
 		authorizer = domain.NewPolicyAuthorizer(policy)
 		metrics.AuthorizationEnforcementEnabled.Set(1)
 	} else {
-		log.Warn("workload authorization 已停用，外部後端 policy 是唯一的 path 授權邊界")
+		log.Warn("workload authorization is disabled; external backend policy is the only path authorization boundary")
 		metrics.AuthorizationEnforcementEnabled.Set(0)
 	}
 	authzOptions := application.AuthorizationOptions{Enabled: cfg.Authorization.Enabled, Authorizer: authorizer}
@@ -150,7 +150,7 @@ func main() {
 	metrics.InitMetrics()
 	authenticator, webhookTLS, err := buildWebhookSecurity(cfg)
 	if err != nil {
-		log.Fatal("建立 webhook 安全設定失敗", zap.Error(err))
+		log.Fatal("failed to configure webhook security", zap.Error(err))
 	}
 	webhookMux := http.NewServeMux()
 	webhookMux.Handle("/mutate", delivery.NewWebhookHandler(mutateUC, authenticator))
@@ -214,7 +214,7 @@ func main() {
 		}))
 	}
 	opts = append(opts, graceful.WithCleanup(func(ctx context.Context) error {
-		log.Info("正在關閉 HTTP servers")
+		log.Info("shutting down HTTP servers")
 		if err := webhookServer.Shutdown(ctx); err != nil {
 			_ = webhookServer.Close()
 			return err
@@ -240,16 +240,16 @@ func buildWebhookSecurity(cfg *configs.Config) (delivery.RequestAuthenticator, *
 	case "mtls":
 		pem, err := os.ReadFile(cfg.Webhook.ClientCAFile)
 		if err != nil {
-			return nil, nil, fmt.Errorf("讀取 webhook client CA: %w", err)
+			return nil, nil, fmt.Errorf("read webhook client CA: %w", err)
 		}
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(pem) {
-			return nil, nil, fmt.Errorf("webhook client CA 不含有效憑證")
+			return nil, nil, fmt.Errorf("webhook client CA contains no valid certificates")
 		}
 		tlsConfig.ClientCAs = pool
 		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
 		return delivery.NewMTLSAuthenticator(cfg.Webhook.AllowedPrincipals), tlsConfig, nil
 	default:
-		return nil, nil, fmt.Errorf("未知 webhook auth mode")
+		return nil, nil, fmt.Errorf("unknown webhook authentication mode")
 	}
 }
