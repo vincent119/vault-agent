@@ -53,5 +53,5 @@ operations:
 
 authorization:
   enabled: true
-  policy_file: /etc/vault-agent/policy/policy.yaml
-  policy_dir: "" # 與 policy_file 二擇一
+  policy_file: "" # 與 policy_dir 二擇一
+  policy_dir: /app/policy

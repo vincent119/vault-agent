@@ -52,7 +52,7 @@ spec:
               mountPath: "/etc/vault-agent/tls"
             - name: vault-agent-policy
               readOnly: true
-              mountPath: "/etc/vault-agent/policy"
+              mountPath: "/app/policy"
             - name: vault-agent-webhook-auth
               readOnly: true
               mountPath: "/etc/vault-agent/webhook-auth"
@@ -78,8 +78,8 @@ spec:
               value: "/etc/vault-agent/webhook-auth/token"
             - name: AUTHORIZATION_ENABLED
               value: "true"
-            - name: AUTHORIZATION_POLICY_FILE
-              value: "/etc/vault-agent/policy/policy.yaml"
+            - name: AUTHORIZATION_POLICY_DIR
+              value: "/app/policy"
             - name: TLS_CERT_FILE
               value: "/etc/vault-agent/tls/tls.crt"
             - name: TLS_KEY_FILE
