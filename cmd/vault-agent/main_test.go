@@ -3,9 +3,58 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
+
+func readinessStatus(t *testing.T, readiness http.Handler) int {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	readiness.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	return recorder.Code
+}
+
+func TestReadinessHandler_TransitionsToNotReady(t *testing.T) {
+	readiness := newReadinessState()
+	if got := readinessStatus(t, readiness); got != http.StatusOK {
+		t.Fatalf("initial readiness status = %d, want %d", got, http.StatusOK)
+	}
+
+	readiness.markNotReady()
+	if got := readinessStatus(t, readiness); got != http.StatusServiceUnavailable {
+		t.Fatalf("shutdown readiness status = %d, want %d", got, http.StatusServiceUnavailable)
+	}
+}
+
+func TestWaitForTermination_ContextMarksNotReady(t *testing.T) {
+	readiness := newReadinessState()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := waitForTermination(ctx, make(chan error), readiness); err != nil {
+		t.Fatalf("waitForTermination() error = %v", err)
+	}
+	if got := readinessStatus(t, readiness); got != http.StatusServiceUnavailable {
+		t.Fatalf("readiness status = %d, want %d", got, http.StatusServiceUnavailable)
+	}
+}
+
+func TestWaitForTermination_ServerErrorMarksNotReady(t *testing.T) {
+	readiness := newReadinessState()
+	wantErr := errors.New("server failed")
+	errCh := make(chan error, 1)
+	errCh <- wantErr
+
+	err := waitForTermination(context.Background(), errCh, readiness)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("waitForTermination() error = %v, want %v", err, wantErr)
+	}
+	if got := readinessStatus(t, readiness); got != http.StatusServiceUnavailable {
+		t.Fatalf("readiness status = %d, want %d", got, http.StatusServiceUnavailable)
+	}
+}
 
 type blockingWorker struct {
 	started  chan struct{}

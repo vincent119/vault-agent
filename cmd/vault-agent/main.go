@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"vault-agent/internal/configs"
@@ -28,6 +29,39 @@ import (
 
 type syncWorkerRunner interface {
 	Run(context.Context)
+}
+
+type readinessState struct {
+	ready atomic.Bool
+}
+
+func newReadinessState() *readinessState {
+	state := &readinessState{}
+	state.ready.Store(true)
+	return state
+}
+
+func (s *readinessState) markNotReady() {
+	s.ready.Store(false)
+}
+
+func (s *readinessState) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	if !s.ready.Load() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func waitForTermination(ctx context.Context, serverErrors <-chan error, readiness *readinessState) error {
+	select {
+	case err := <-serverErrors:
+		readiness.markNotReady()
+		return err
+	case <-ctx.Done():
+		readiness.markNotReady()
+		return nil
+	}
 }
 
 func startSyncWorker(parent context.Context, worker syncWorkerRunner) (context.CancelFunc, <-chan struct{}) {
@@ -174,6 +208,7 @@ func main() {
 
 	// 7. 分離 Webhook 與維運路由
 	metrics.InitMetrics()
+	readiness := newReadinessState()
 	authenticator, webhookTLS, err := buildWebhookSecurity(cfg)
 	if err != nil {
 		log.Fatal("failed to configure webhook security", zap.Error(err))
@@ -192,7 +227,7 @@ func main() {
 		log.Info("metrics disabled")
 	}
 	operationsMux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	operationsMux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	operationsMux.Handle("/readyz", readiness)
 
 	webhookServer := &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.Webhook.Port),
@@ -224,13 +259,11 @@ func main() {
 		go serve(func() error { return webhookServer.ListenAndServeTLS(tlsCfg.CertFile, tlsCfg.KeyFile) })
 		go serve(operationsServer.ListenAndServe)
 		log.Info("servers listening", zap.String("webhook.addr", webhookServer.Addr), zap.String("operations.addr", operationsServer.Addr))
-		select {
-		case err := <-errCh:
-			return err
-		case <-ctx.Done():
+		waitErr := waitForTermination(ctx, errCh, readiness)
+		if ctx.Err() != nil {
 			log.Info("shutdown signal received")
-			return nil
 		}
+		return waitErr
 	}
 
 	opts := []graceful.Option{
