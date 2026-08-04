@@ -101,6 +101,8 @@ spec:
               value: "true"
             - name: AUTHORIZATION_POLICY_DIR
               value: "/app/policy"
+            - name: AUTHORIZATION_RELOAD_INTERVAL_SECONDS
+              value: "30"
             - name: TLS_CERT_FILE
               value: "/etc/vault-agent/tls/tls.crt"
             - name: TLS_KEY_FILE

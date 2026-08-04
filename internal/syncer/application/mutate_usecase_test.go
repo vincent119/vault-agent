@@ -39,10 +39,10 @@ func TestMutateUseCase_UnauthorizedPathDoesNotFetch(t *testing.T) {
 		domain.AnnotationInject: "true", domain.AnnotationPath: "teams/team-b/db",
 	}}, Spec: corev1.PodSpec{ServiceAccountName: "app", Containers: []corev1.Container{{Name: "app"}}}}
 	if _, err := uc.Execute(context.Background(), podAdmissionRequest(t, pod)); err == nil {
-		t.Fatal("未授權 path 預期失敗")
+		t.Fatal("unauthorized path must fail")
 	}
 	if fetcher.calls != 0 {
-		t.Fatalf("未授權請求不得 fetch，calls=%d", fetcher.calls)
+		t.Fatalf("unauthorized request must not fetch, calls=%d", fetcher.calls)
 	}
 }
 
@@ -56,7 +56,7 @@ func TestMutateUseCase_AuthorizationDisabledBypassesPolicyOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	if fetcher.calls != 1 {
-		t.Fatalf("停用 authorization 時預期 fetch 一次，calls=%d", fetcher.calls)
+		t.Fatalf("disabled authorization must fetch once, calls=%d", fetcher.calls)
 	}
 }
 

@@ -18,6 +18,9 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"vault-agent/internal/configs"
+	"vault-agent/internal/syncer/domain"
 )
 
 func readinessStatus(t *testing.T, readiness http.Handler) int {
@@ -298,5 +301,52 @@ func TestWaitForSyncWorker_DeadlineExceeded(t *testing.T) {
 	err := waitForSyncWorker(ctx, make(chan struct{}))
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waitForSyncWorker() error = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+func TestBuildAuthorization_ReloadLifecycle(t *testing.T) {
+	policyFile := filepath.Join(t.TempDir(), "policy.yaml")
+	policy := []byte("version: v1\nwebhook_rules: []\nsync_rules: []\n")
+	if err := os.WriteFile(policyFile, policy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	options, reloader, err := buildAuthorization(configs.AuthorizationConfig{
+		Enabled:               true,
+		PolicyFile:            policyFile,
+		ReloadIntervalSeconds: 30,
+	})
+	if err != nil {
+		t.Fatalf("buildAuthorization() error = %v", err)
+	}
+	if !options.Enabled || options.Authorizer == nil {
+		t.Fatal("enabled authorization must provide an authorizer")
+	}
+	if _, ok := options.Authorizer.(*domain.ReloadablePolicyAuthorizer); !ok {
+		t.Fatalf("authorizer type = %T, want *domain.ReloadablePolicyAuthorizer", options.Authorizer)
+	}
+	if reloader == nil {
+		t.Fatal("positive reload interval must create a policy reloader")
+	}
+
+	options, reloader, err = buildAuthorization(configs.AuthorizationConfig{
+		Enabled:    true,
+		PolicyFile: policyFile,
+	})
+	if err != nil {
+		t.Fatalf("buildAuthorization() with zero interval error = %v", err)
+	}
+	if !options.Enabled || options.Authorizer == nil || reloader != nil {
+		t.Fatal("zero reload interval must keep startup authorization and disable the reloader")
+	}
+}
+
+func TestBuildAuthorization_InvalidInitialPolicyFailsClosed(t *testing.T) {
+	policyFile := filepath.Join(t.TempDir(), "invalid.yaml")
+	if err := os.WriteFile(policyFile, []byte("version: invalid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := buildAuthorization(configs.AuthorizationConfig{Enabled: true, PolicyFile: policyFile}); err == nil {
+		t.Fatal("invalid initial policy must fail authorization startup")
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"github.com/spf13/viper"
 )
 
+const defaultAuthorizationReloadIntervalSeconds = 30
+
 // Config 包含所有系統設定。
 // 優先順序：OS Env > config.yaml > 預設值
 type Config struct {
@@ -126,9 +128,10 @@ type OperationsConfig struct {
 
 // AuthorizationConfig 定義 workload policy 的開關與互斥載入來源。
 type AuthorizationConfig struct {
-	Enabled    bool   `mapstructure:"enabled"`
-	PolicyFile string `mapstructure:"policy_file"`
-	PolicyDir  string `mapstructure:"policy_dir"`
+	Enabled               bool   `mapstructure:"enabled"`
+	PolicyFile            string `mapstructure:"policy_file"`
+	PolicyDir             string `mapstructure:"policy_dir"`
+	ReloadIntervalSeconds int    `mapstructure:"reload_interval_seconds"`
 }
 
 // Validate 驗證安全性相關的設定組合，避免啟動後降級為不安全模式。
@@ -170,6 +173,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Authorization.Enabled && c.Authorization.PolicyFile == "" && c.Authorization.PolicyDir == "" {
 		return fmt.Errorf("authorization requires policy_file or policy_dir when enabled")
+	}
+	if c.Authorization.ReloadIntervalSeconds < 0 {
+		return fmt.Errorf("authorization.reload_interval_seconds must not be negative")
 	}
 	return nil
 }
@@ -227,6 +233,7 @@ func LoadConfig() (*Config, error) {
 	_ = v.BindEnv("authorization.enabled", "AUTHORIZATION_ENABLED")
 	_ = v.BindEnv("authorization.policy_file", "AUTHORIZATION_POLICY_FILE")
 	_ = v.BindEnv("authorization.policy_dir", "AUTHORIZATION_POLICY_DIR")
+	_ = v.BindEnv("authorization.reload_interval_seconds", "AUTHORIZATION_RELOAD_INTERVAL_SECONDS")
 
 	// 設定預設值須在 ReadInConfig 之前，確保邏輯明確
 	v.SetDefault("app.port", 8080)
@@ -247,6 +254,7 @@ func LoadConfig() (*Config, error) {
 	v.SetDefault("webhook.auth_mode", "disabled")
 	v.SetDefault("operations.port", 8081)
 	v.SetDefault("authorization.enabled", true)
+	v.SetDefault("authorization.reload_interval_seconds", defaultAuthorizationReloadIntervalSeconds)
 
 	// 嘗試讀取 config 檔案；找不到時允許只依賴 OS / K8s Env 繼續執行
 	if err := v.ReadInConfig(); err != nil {

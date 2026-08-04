@@ -16,7 +16,7 @@ func TestConfig_ProductionWebhookAuthRequired(t *testing.T) {
 	cfg.App.Env = "prod"
 	cfg.Webhook.AuthMode = "disabled"
 	if err := cfg.Validate(); err == nil {
-		t.Fatal("production 停用 webhook 認證時預期驗證失敗")
+		t.Fatal("production must reject disabled webhook authentication")
 	}
 }
 
@@ -24,7 +24,7 @@ func TestConfig_AuthorizationSwitch(t *testing.T) {
 	cfg := validTestConfig()
 	cfg.Authorization = AuthorizationConfig{Enabled: false}
 	if err := cfg.Validate(); err != nil {
-		t.Fatalf("停用 authorization 時不應要求 policy：%v", err)
+		t.Fatalf("disabled authorization must not require a policy: %v", err)
 	}
 }
 
@@ -32,21 +32,65 @@ func TestConfig_PolicySourceMutualExclusion(t *testing.T) {
 	cfg := validTestConfig()
 	cfg.Authorization.PolicyDir = "/etc/policies"
 	if err := cfg.Validate(); err == nil {
-		t.Fatal("同時設定 policy_file 與 policy_dir 時預期驗證失敗")
+		t.Fatal("policy_file and policy_dir must be mutually exclusive")
 	}
 
 	cfg = validTestConfig()
 	cfg.Authorization.PolicyFile = ""
 	if err := cfg.Validate(); err == nil {
-		t.Fatal("啟用 authorization 但未設定 policy 來源時預期驗證失敗")
+		t.Fatal("enabled authorization must require a policy source")
 	}
+}
+
+func TestConfig_AuthorizationReloadInterval(t *testing.T) {
+	if defaultAuthorizationReloadIntervalSeconds != 30 {
+		t.Fatalf("default authorization reload interval = %d, want 30", defaultAuthorizationReloadIntervalSeconds)
+	}
+
+	cfg := validTestConfig()
+	cfg.Authorization.ReloadIntervalSeconds = -1
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("negative authorization reload interval must be rejected")
+	}
+
+	cfg.Authorization.ReloadIntervalSeconds = 0
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("zero authorization reload interval must disable hot reload: %v", err)
+	}
+}
+
+func TestLoadConfig_AuthorizationReloadIntervalDefaultAndEnvironment(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		t.Setenv("AUTHORIZATION_POLICY_FILE", "/etc/policy.yaml")
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig() error = %v", err)
+		}
+		if cfg.Authorization.ReloadIntervalSeconds != 30 {
+			t.Fatalf("reload interval = %d, want 30", cfg.Authorization.ReloadIntervalSeconds)
+		}
+	})
+
+	t.Run("environment disables reload", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		t.Setenv("AUTHORIZATION_POLICY_FILE", "/etc/policy.yaml")
+		t.Setenv("AUTHORIZATION_RELOAD_INTERVAL_SECONDS", "0")
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig() error = %v", err)
+		}
+		if cfg.Authorization.ReloadIntervalSeconds != 0 {
+			t.Fatalf("reload interval = %d, want 0", cfg.Authorization.ReloadIntervalSeconds)
+		}
+	})
 }
 
 func TestConfig_InvalidAuthMode(t *testing.T) {
 	cfg := validTestConfig()
 	cfg.Webhook.AuthMode = "anonymous"
 	if err := cfg.Validate(); err == nil {
-		t.Fatal("未知 auth mode 時預期驗證失敗")
+		t.Fatal("unknown authentication mode must be rejected")
 	}
 }
 
@@ -54,6 +98,6 @@ func TestConfig_ListenerPorts(t *testing.T) {
 	cfg := validTestConfig()
 	cfg.Operations.Port = cfg.Webhook.Port
 	if err := cfg.Validate(); err == nil {
-		t.Fatal("兩個 listener 使用相同 port 時預期驗證失敗")
+		t.Fatal("listener ports must differ")
 	}
 }
