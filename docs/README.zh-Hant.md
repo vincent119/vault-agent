@@ -142,7 +142,13 @@ Vault 支援兩種方式（二擇一）：
 ```bash
 make run
 make test
+golangci-lint config verify -c .golangci.yml
+make lint
 ```
+
+Lint使用`.golangci-lint-version`固定的官方binary與repository內`.golangci.yml`。請依[官方安裝文件](https://golangci-lint.run/docs/welcome/install/local/)安裝指定版本；Makefile會在分析前拒絕版本不符的binary。
+
+若`go list ./...`成功但lint在受限環境無法載入packages，請確認`GOCACHE`與`GOLANGCI_LINT_CACHE`指向該環境可寫入的cache目錄。不要在沒有module錯誤證據時執行`go mod tidy`。
 
 > 若要在本機跑 Sync Worker，請提供 `k8s.kubeconfig`；否則只會啟動 HTTP endpoints。
 
