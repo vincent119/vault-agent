@@ -135,7 +135,13 @@ Choose one of:
 ```bash
 make run
 make test
+golangci-lint config verify -c .golangci.yml
+make lint
 ```
+
+Lint uses the official binary version pinned by `.golangci-lint-version` and the repository-owned `.golangci.yml`. Install that version by following the [official installation guide](https://golangci-lint.run/docs/welcome/install/local/); the Makefile rejects a mismatched binary before analysis.
+
+If `go list ./...` succeeds but lint cannot load packages in a restricted environment, point `GOCACHE` and `GOLANGCI_LINT_CACHE` to cache directories writable by that environment. Do not run `go mod tidy` without evidence of a module error.
 
 To enable the sync worker locally, provide `k8s.kubeconfig`; otherwise only HTTP endpoints will run.
 

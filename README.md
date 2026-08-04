@@ -84,6 +84,17 @@ make run
 make test
 ```
 
+**執行 lint：**
+
+先依[官方安裝文件](https://golangci-lint.run/docs/welcome/install/local/)安裝`.golangci-lint-version`指定的binary版本；Makefile會拒絕其他版本。
+
+```bash
+golangci-lint config verify -c .golangci.yml
+make lint
+```
+
+若`go list ./...`成功但lint在受限環境無法載入packages，請確認`GOCACHE`與`GOLANGCI_LINT_CACHE`指向該環境可寫入的cache目錄。不得直接以`go mod tidy`取代診斷。
+
 **部署至 Kubernetes：**
 
 ```bash
