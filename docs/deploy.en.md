@@ -20,6 +20,14 @@ The Deployment injects config via env vars (e.g. `APP_ENV`, `APP_PORT`, `K8S_NAM
 
 Recommendation: keep secrets in Kubernetes Secret (Vault token, AWS creds, metrics basic auth, etc.) and non-sensitive settings in ConfigMap or Deployment env.
 
+## Startup readiness
+
+`/readyz` initially returns `503`. The process loads and validates the webhook TLS certificate/key pair, then binds the webhook and operations listeners. It changes readiness to `200` only after both listeners are bound. If the operations bind fails, the process closes the webhook listener and exits without leaving a partially started socket.
+
+Ready means that this process prepared the TLS key pair and acquired both listeners. It does not prove a real TLS handshake, AdmissionReview, Vault/AWS access, Kubernetes API access, or the first Sync Worker pass. A temporary external backend failure does not remove all webhook replicas from Service endpoints.
+
+For startup failures, check Pod logs for `load webhook TLS key pair`, `bind webhook listener`, or `bind operations listener`, then verify the certificate/key mounts and ports 8443 and 8081. Never record certificates, private keys, tokens, or complete AdmissionReview bodies. `/healthz` remains `200` while the process is alive; shutdown or a server runtime error changes `/readyz` back to `503`.
+
 ## High availability and fail-closed rollout
 
 The prod overlay is fail closed. Only namespaces that opt in and Pods labeled `inject-vault-agent=true` call this webhook.
