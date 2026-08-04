@@ -8,8 +8,9 @@ kubectl apply -k deployments/kustomize/base
 
 ## 重點
 
-- Webhook 設定：`failurePolicy: Ignore`（避免 webhook 異常阻塞 Pod CREATE）
+- Webhook 設定：最終使用 `failurePolicy: Fail`，Webhook 異常時阻止 opt-in Pod 缺少機密仍繼續建立
 - Webhook 過濾：`objectSelector` 只處理 `inject-vault-agent=true` 的 Pod
+- 高可用：2 replicas、RollingUpdate `maxUnavailable: 0` / `maxSurge: 1`、PDB `minAvailable: 1`
 - 安全性：Deployment 預設以 non-root（UID/GID 10000）執行
 - TLS：Deployment 掛載 `vault-agent-tls`，並以 `TLS_CERT_FILE` / `TLS_KEY_FILE` 啟用 HTTPS
 
@@ -18,6 +19,42 @@ kubectl apply -k deployments/kustomize/base
 Deployment 透過環境變數注入設定（例如 `APP_ENV`、`APP_PORT`、`K8S_NAMESPACE`），以及透過 `envFrom.secretRef` 讀取敏感設定（例如 Vault/AWS 憑證）。
 
 > 建議：敏感資訊（Vault token、AWS credentials、metrics basic auth 等）一律放 Secret；非敏感設定放 ConfigMap 或直接在 Deployment env 設定。
+
+## Webhook 高可用與 fail-closed rollout
+
+正式 prod overlay 使用 `failurePolicy: Fail`。只有 namespace opt-in 且 Pod label 為 `inject-vault-agent=true` 的 CREATE 會呼叫 Webhook；非 opt-in Pod 不受本 Webhook failure policy 影響。
+
+Deployment 使用 2 replicas 與 RollingUpdate 0/1。PDB `minAvailable: 1` 只保護 voluntary eviction，不保證 node、zone、control plane、TLS 或外部 backend 故障時零中斷。Hostname 使用 `ScheduleAnyway` topology spread；zone 只採 preferred pod anti-affinity，因此拓撲不足時仍可能把兩個 replicas 排在同一 failure domain。
+
+首次遷移必須分兩階段，不得直接從舊版單 replica `Ignore` 跳到正式 prod：
+
+```bash
+# Phase 1：以相同 prod 設定建立 HA，但暫時維持 Ignore
+kubectl apply --dry-run=server -k deployments/kustomize/overlays/prod-fail-open
+kubectl apply -k deployments/kustomize/overlays/prod-fail-open
+kubectl rollout status deployment/vault-agent -n vault-agent
+kubectl get endpointslice -n vault-agent -l kubernetes.io/service-name=vault-agent
+
+# Phase 2：確認兩個 ready endpoints 後切回正式 fail closed
+kubectl apply --dry-run=server -k deployments/kustomize/overlays/prod
+kubectl apply -k deployments/kustomize/overlays/prod
+kubectl rollout status deployment/vault-agent -n vault-agent
+kubectl get mutatingwebhookconfiguration vault-agent -o jsonpath='{.webhooks[0].failurePolicy}{"\n"}'
+```
+
+執行 Phase 2 前，確認至少有兩個可排程 node，並檢查實際 node/zone 分布。`prod-fail-open` 只供首次遷移與緊急 rollback，不得作為長期 desired state。
+
+若切換後發生 admission outage，先重新套用 fail-open overlay 解除阻塞，再 rollback Deployment：
+
+```bash
+kubectl apply -k deployments/kustomize/overlays/prod-fail-open
+kubectl rollout undo deployment/vault-agent -n vault-agent
+kubectl rollout status deployment/vault-agent -n vault-agent
+```
+
+修復後必須重新完成 Phase 1 驗證，再套用 prod overlay 回復 `Fail`。Rollback 不得停用 caller authentication、workload authorization或放寬 RBAC。
+
+監控至少包含 desired/available replicas、Pod readiness/restarts 與 Service ready endpoints。平台可取得時再加入 API Server admission webhook failure、rejection 與 latency；否則使用 synthetic opt-in admission、Kubernetes events 與 audit data 補足。監控資料不得包含 secret path、keys、token 或完整 AdmissionReview。
 
 ## 優雅終止時間預算
 
@@ -53,7 +90,8 @@ kubectl apply --dry-run=server -k deployments/kustomize/overlays/prod
 4. Kubernetes deployment 預設使用 `AUTHORIZATION_POLICY_DIR=/app/policy` 載入 ConfigMap 內的多個 policy YAML；若改用 `authorization.policy_file`，不得同時設定 `policy_dir`。
 5. 為每個受管 namespace 建立 RoleBinding，只授予 vault-agent 對 Secret 的 `list`、`update`。
 6. 驗證 `/mutate` 使用 `443 -> 8443`，probe 與 metrics 使用 operations port `8081`。
-7. 完成合法與拒絕案例後才啟用 Webhook；平台無法提供 caller credential 時維持 disabled，不得退回匿名模式。
-8. 確認 `/readyz` 正常為 `200`，收到 termination signal 後為 `503`，且 `/healthz` 在 process 存活期間維持 `200`。
+7. 依上方兩階段程序確認2個ready endpoints，再把failure policy切為`Fail`。
+8. 完成合法與拒絕案例後才啟用 Webhook；平台無法提供 caller credential 時維持 disabled，不得退回匿名模式。
+9. 確認 `/readyz` 正常為 `200`，收到 termination signal 後為 `503`，且 `/healthz` 在 process 存活期間維持 `200`。
 
-Rollback 時先將 Webhook auth mode 切回 disabled，再回復 Service 或 deployment；不要以放寬 RBAC 作為 rollback。
+Rollback 時使用`prod-fail-open`暫時解除admission阻塞，再回復Deployment；不得停用Webhook authentication、authorization或放寬RBAC。

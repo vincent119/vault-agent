@@ -33,7 +33,7 @@ Mutating Webhook 同時透過 `MutatingWebhookConfiguration.objectSelector` 過�
 
 - `inject-vault-agent: "true"`
 
-> 定義位置：`deployments/kustomize/base/webhook.yaml`
+> 定義位置：`deployments/kustomize/base/admission.yaml`
 > **注意**：此 label 必須加在 **`spec.template.metadata.labels`**（Pod template），而非 Deployment 頂層的 `metadata.labels`。加在錯誤位置不會報錯，但 webhook 的 `objectSelector` 比對的是 Pod 物件本身的 label，Deployment 的 label 不會繼承到 Pod 上。
 
 ```yaml
