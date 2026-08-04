@@ -28,6 +28,7 @@ Vault-Agent is a **Go**-based Kubernetes secret sync controller following **DDD 
 | **背景同步 Worker** | 定期掃描帶有標籤的 Kubernetes Secret，主動從遠端後端覆寫更新，確保資料一致 |
 | **多密鑰後端** | 同時支援 **HashiCorp Vault**（KV v2，Token / K8s Auth）與 **AWS Secrets Manager** |
 | **可觀測性** | Prometheus `/metrics`、可選 OTLP gRPC Tracing、結構化日誌（zlogger） |
+| **啟動就緒** | `/readyz` 初始回傳 `503`；TLS key pair 有效且 Webhook、operations listeners 都成功 bind 後才回傳 `200` |
 | **優雅關機** | Kubernetes 使用 5 秒 native preStop 與 45 秒 termination budget；收到 `SIGINT`/`SIGTERM` 後 `/readyz` 回傳 `503`，並在共用 30 秒內依序停止 HTTP、等待 Worker、清理 tracer |
 | **安全執行** | 以 non-root（UID/GID 10000）執行；Webhook 只攔截 opt-in Pod，並以 2 replicas 與 `failurePolicy: Fail` 防止缺少機密仍繼續建立 |
 
@@ -61,7 +62,8 @@ vault-agent/
 | 端點 | 說明 |
 | ------ | ------ |
 | `POST /mutate` | Kubernetes Mutating Webhook |
-| `GET /healthz` | Liveness / Readiness Probe |
+| `GET /healthz` | Liveness Probe |
+| `GET /readyz` | 啟動就緒狀態 / Readiness Probe |
 | `GET /metrics` | Prometheus metrics（可加 Basic Auth） |
 
 ---

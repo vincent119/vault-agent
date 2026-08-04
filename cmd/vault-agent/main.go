@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"sync/atomic"
@@ -36,9 +37,11 @@ type readinessState struct {
 }
 
 func newReadinessState() *readinessState {
-	state := &readinessState{}
-	state.ready.Store(true)
-	return state
+	return &readinessState{}
+}
+
+func (s *readinessState) markReady() {
+	s.ready.Store(true)
 }
 
 func (s *readinessState) markNotReady() {
@@ -51,6 +54,42 @@ func (s *readinessState) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+type listenFunc func(network, address string) (net.Listener, error)
+
+type serverListeners struct {
+	webhook    net.Listener
+	operations net.Listener
+}
+
+func prepareWebhookTLS(config *tls.Config, certificateFile, privateKeyFile string) (*tls.Config, error) {
+	if config == nil {
+		return nil, fmt.Errorf("webhook TLS config is nil")
+	}
+	certificate, err := tls.LoadX509KeyPair(certificateFile, privateKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load webhook TLS key pair: %w", err)
+	}
+	prepared := config.Clone()
+	prepared.Certificates = []tls.Certificate{certificate}
+	return prepared, nil
+}
+
+func bindServerListeners(webhookAddress, operationsAddress string, listen listenFunc) (*serverListeners, error) {
+	webhookListener, err := listen("tcp", webhookAddress)
+	if err != nil {
+		return nil, fmt.Errorf("bind webhook listener: %w", err)
+	}
+	operationsListener, err := listen("tcp", operationsAddress)
+	if err != nil {
+		bindErr := fmt.Errorf("bind operations listener: %w", err)
+		if closeErr := webhookListener.Close(); closeErr != nil {
+			return nil, errors.Join(bindErr, fmt.Errorf("close webhook listener: %w", closeErr))
+		}
+		return nil, bindErr
+	}
+	return &serverListeners{webhook: webhookListener, operations: operationsListener}, nil
 }
 
 func waitForTermination(ctx context.Context, serverErrors <-chan error, readiness *readinessState) error {
@@ -256,6 +295,16 @@ func runServer() {
 			defer cancelWorker()
 			syncWorkerDone = done
 		}
+
+		preparedTLS, err := prepareWebhookTLS(webhookServer.TLSConfig, tlsCfg.CertFile, tlsCfg.KeyFile)
+		if err != nil {
+			return err
+		}
+		listeners, err := bindServerListeners(webhookServer.Addr, operationsServer.Addr, net.Listen)
+		if err != nil {
+			return err
+		}
+		webhookServer.TLSConfig = preparedTLS
 		errCh := make(chan error, 2)
 		serve := func(run func() error) {
 			serveErr := run()
@@ -263,8 +312,9 @@ func runServer() {
 				errCh <- serveErr
 			}
 		}
-		go serve(func() error { return webhookServer.ListenAndServeTLS(tlsCfg.CertFile, tlsCfg.KeyFile) })
-		go serve(operationsServer.ListenAndServe)
+		go serve(func() error { return webhookServer.ServeTLS(listeners.webhook, "", "") })
+		go serve(func() error { return operationsServer.Serve(listeners.operations) })
+		readiness.markReady()
 		log.Info("servers listening", zap.String("webhook.addr", webhookServer.Addr), zap.String("operations.addr", operationsServer.Addr))
 		waitErr := waitForTermination(ctx, errCh, readiness)
 		if ctx.Err() != nil {

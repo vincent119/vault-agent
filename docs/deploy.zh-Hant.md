@@ -20,6 +20,14 @@ Deployment 透過環境變數注入設定（例如 `APP_ENV`、`APP_PORT`、`K8S
 
 > 建議：敏感資訊（Vault token、AWS credentials、metrics basic auth 等）一律放 Secret；非敏感設定放 ConfigMap 或直接在 Deployment env 設定。
 
+## Startup readiness
+
+Process 啟動後，`/readyz` 初始回傳 `503`。Application 先載入並驗證 Webhook TLS certificate/key pair，再依序 bind Webhook 與 operations listeners；兩個 listeners 都成功後才將 `/readyz` 切換為 `200`。若 operations listener bind 失敗，application 會關閉已取得的 Webhook listener並退出，不保留半啟動socket。
+
+Ready只代表此process已完成TLS key pair準備並取得兩個listeners，不代表已完成真實TLS handshake、AdmissionReview、Vault/AWS存取、Kubernetes API呼叫或Sync Worker首輪同步。外部backend暫時故障不會把所有Webhook replicas移出Service endpoints。
+
+啟動排障時先檢查Pod logs中的`load webhook TLS key pair`、`bind webhook listener`或`bind operations listener`錯誤，再檢查certificate/key掛載與8443、8081 ports。不得把certificate、private key、token或完整AdmissionReview寫入排障紀錄。`/healthz`在process存活期間維持`200`；shutdown或server runtime error會讓`/readyz`回到`503`。
+
 ## Webhook 高可用與 fail-closed rollout
 
 正式 prod overlay 使用 `failurePolicy: Fail`。只有 namespace opt-in 且 Pod label 為 `inject-vault-agent=true` 的 CREATE 會呼叫 Webhook；非 opt-in Pod 不受本 Webhook failure policy 影響。
@@ -92,6 +100,6 @@ kubectl apply --dry-run=server -k deployments/kustomize/overlays/prod
 6. 驗證 `/mutate` 使用 `443 -> 8443`，probe 與 metrics 使用 operations port `8081`。
 7. 依上方兩階段程序確認2個ready endpoints，再把failure policy切為`Fail`。
 8. 完成合法與拒絕案例後才啟用 Webhook；平台無法提供 caller credential 時維持 disabled，不得退回匿名模式。
-9. 確認 `/readyz` 正常為 `200`，收到 termination signal 後為 `503`，且 `/healthz` 在 process 存活期間維持 `200`。
+9. 確認 `/readyz` 啟動時先為 `503`，兩個 listeners 完成後為 `200`，收到 termination signal 後回到 `503`；`/healthz` 在 process 存活期間維持 `200`。
 
 Rollback 時使用`prod-fail-open`暫時解除admission阻塞，再回復Deployment；不得停用Webhook authentication、authorization或放寬RBAC。

@@ -2,9 +2,20 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -16,10 +27,15 @@ func readinessStatus(t *testing.T, readiness http.Handler) int {
 	return recorder.Code
 }
 
-func TestReadinessHandler_TransitionsToNotReady(t *testing.T) {
+func TestReadinessHandler_StartsNotReadyAndTransitions(t *testing.T) {
 	readiness := newReadinessState()
+	if got := readinessStatus(t, readiness); got != http.StatusServiceUnavailable {
+		t.Fatalf("initial readiness status = %d, want %d", got, http.StatusServiceUnavailable)
+	}
+
+	readiness.markReady()
 	if got := readinessStatus(t, readiness); got != http.StatusOK {
-		t.Fatalf("initial readiness status = %d, want %d", got, http.StatusOK)
+		t.Fatalf("ready status = %d, want %d", got, http.StatusOK)
 	}
 
 	readiness.markNotReady()
@@ -30,6 +46,7 @@ func TestReadinessHandler_TransitionsToNotReady(t *testing.T) {
 
 func TestWaitForTermination_ContextMarksNotReady(t *testing.T) {
 	readiness := newReadinessState()
+	readiness.markReady()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -43,6 +60,7 @@ func TestWaitForTermination_ContextMarksNotReady(t *testing.T) {
 
 func TestWaitForTermination_ServerErrorMarksNotReady(t *testing.T) {
 	readiness := newReadinessState()
+	readiness.markReady()
 	wantErr := errors.New("server failed")
 	errCh := make(chan error, 1)
 	errCh <- wantErr
@@ -53,6 +71,186 @@ func TestWaitForTermination_ServerErrorMarksNotReady(t *testing.T) {
 	}
 	if got := readinessStatus(t, readiness); got != http.StatusServiceUnavailable {
 		t.Fatalf("readiness status = %d, want %d", got, http.StatusServiceUnavailable)
+	}
+}
+
+type fakeAddr string
+
+func (a fakeAddr) Network() string { return "tcp" }
+func (a fakeAddr) String() string  { return string(a) }
+
+type fakeListener struct {
+	closeErr  error
+	closeCall int
+}
+
+func (l *fakeListener) Accept() (net.Conn, error) { return nil, errors.New("accept not implemented") }
+func (l *fakeListener) Close() error {
+	l.closeCall++
+	return l.closeErr
+}
+func (l *fakeListener) Addr() net.Addr { return fakeAddr("test") }
+
+func writeTestKeyPair(t *testing.T) (string, string) {
+	t.Helper()
+
+	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate private key: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "vault-agent.test"},
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	certificateDER, err := x509.CreateCertificate(rand.Reader, template, template, &privateKey.PublicKey, privateKey)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	privateKeyDER, err := x509.MarshalPKCS8PrivateKey(privateKey)
+	if err != nil {
+		t.Fatalf("marshal private key: %v", err)
+	}
+
+	testDir := t.TempDir()
+	certificateFile := filepath.Join(testDir, "tls.crt")
+	privateKeyFile := filepath.Join(testDir, "tls.key")
+	if err := os.WriteFile(certificateFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificateDER}), 0o600); err != nil {
+		t.Fatalf("write certificate: %v", err)
+	}
+	if err := os.WriteFile(privateKeyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateKeyDER}), 0o600); err != nil {
+		t.Fatalf("write private key: %v", err)
+	}
+	return certificateFile, privateKeyFile
+}
+
+func TestPrepareWebhookTLS_InvalidKeyPair(t *testing.T) {
+	testDir := t.TempDir()
+	certificateFile := filepath.Join(testDir, "tls.crt")
+	privateKeyFile := filepath.Join(testDir, "tls.key")
+	if err := os.WriteFile(certificateFile, []byte("invalid certificate"), 0o600); err != nil {
+		t.Fatalf("write certificate: %v", err)
+	}
+	if err := os.WriteFile(privateKeyFile, []byte("invalid private key"), 0o600); err != nil {
+		t.Fatalf("write private key: %v", err)
+	}
+
+	_, err := prepareWebhookTLS(&tls.Config{MinVersion: tls.VersionTLS12}, certificateFile, privateKeyFile)
+	if err == nil {
+		t.Fatal("prepareWebhookTLS() error = nil, want error")
+	}
+}
+
+func TestPrepareWebhookTLS_PreservesSecurityConfig(t *testing.T) {
+	certificateFile, privateKeyFile := writeTestKeyPair(t)
+	clientCAs := x509.NewCertPool()
+	original := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs:  clientCAs,
+	}
+
+	prepared, err := prepareWebhookTLS(original, certificateFile, privateKeyFile)
+	if err != nil {
+		t.Fatalf("prepareWebhookTLS() error = %v", err)
+	}
+	if prepared == original {
+		t.Fatal("prepareWebhookTLS() returned original config, want clone")
+	}
+	if prepared.MinVersion != original.MinVersion || prepared.ClientAuth != original.ClientAuth || prepared.ClientCAs != clientCAs {
+		t.Fatal("prepareWebhookTLS() did not preserve security config")
+	}
+	if len(prepared.Certificates) != 1 {
+		t.Fatalf("prepared certificate count = %d, want 1", len(prepared.Certificates))
+	}
+	if len(original.Certificates) != 0 {
+		t.Fatalf("original certificate count = %d, want 0", len(original.Certificates))
+	}
+}
+
+func TestStartServerListeners_MarksReadyAfterBothBind(t *testing.T) {
+	readiness := newReadinessState()
+	webhookListener := &fakeListener{}
+	operationsListener := &fakeListener{}
+	addresses := make([]string, 0, 2)
+	listeners := []net.Listener{webhookListener, operationsListener}
+
+	bound, err := bindServerListeners(":8443", ":8081", func(_ string, address string) (net.Listener, error) {
+		if got := readinessStatus(t, readiness); got != http.StatusServiceUnavailable {
+			t.Fatalf("readiness during bind = %d, want %d", got, http.StatusServiceUnavailable)
+		}
+		addresses = append(addresses, address)
+		return listeners[len(addresses)-1], nil
+	})
+	if err != nil {
+		t.Fatalf("bindServerListeners() error = %v", err)
+	}
+	if bound.webhook != webhookListener || bound.operations != operationsListener {
+		t.Fatal("bindServerListeners() returned unexpected listeners")
+	}
+	if len(addresses) != 2 || addresses[0] != ":8443" || addresses[1] != ":8081" {
+		t.Fatalf("bind addresses = %v, want [:8443 :8081]", addresses)
+	}
+
+	readiness.markReady()
+	if got := readinessStatus(t, readiness); got != http.StatusOK {
+		t.Fatalf("readiness after both binds = %d, want %d", got, http.StatusOK)
+	}
+}
+
+func TestStartServerListeners_WebhookBindFailure(t *testing.T) {
+	wantErr := errors.New("webhook bind failed")
+	callCount := 0
+
+	_, err := bindServerListeners(":8443", ":8081", func(_ string, _ string) (net.Listener, error) {
+		callCount++
+		return nil, wantErr
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("bindServerListeners() error = %v, want %v", err, wantErr)
+	}
+	if callCount != 1 {
+		t.Fatalf("listen call count = %d, want 1", callCount)
+	}
+}
+
+func TestStartServerListeners_OperationsBindFailureClosesWebhookListener(t *testing.T) {
+	wantErr := errors.New("operations bind failed")
+	webhookListener := &fakeListener{}
+	callCount := 0
+
+	_, err := bindServerListeners(":8443", ":8081", func(_ string, _ string) (net.Listener, error) {
+		callCount++
+		if callCount == 1 {
+			return webhookListener, nil
+		}
+		return nil, wantErr
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("bindServerListeners() error = %v, want %v", err, wantErr)
+	}
+	if webhookListener.closeCall != 1 {
+		t.Fatalf("webhook listener close count = %d, want 1", webhookListener.closeCall)
+	}
+}
+
+func TestStartServerListeners_OperationsBindFailurePreservesCloseError(t *testing.T) {
+	bindErr := errors.New("operations bind failed")
+	closeErr := errors.New("webhook close failed")
+	webhookListener := &fakeListener{closeErr: closeErr}
+	callCount := 0
+
+	_, err := bindServerListeners(":8443", ":8081", func(_ string, _ string) (net.Listener, error) {
+		callCount++
+		if callCount == 1 {
+			return webhookListener, nil
+		}
+		return nil, bindErr
+	})
+	if !errors.Is(err, bindErr) || !errors.Is(err, closeErr) {
+		t.Fatalf("bindServerListeners() error = %v, want bind and close causes", err)
 	}
 }
 
