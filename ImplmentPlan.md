@@ -43,7 +43,7 @@ vault-agent/
 ├── docs/                           # 文件相關
 ├── README.md                       # 專案說明文件
 ├── .gitignore                      # Git 忽略檔案清單
-├── Dockerfile                      # Go Multi-stage build (golang:1.25 + distroless)
+├── Dockerfile                      # Go Multi-stage build（Chainguard Go builder + distroless）
 ├── Makefile                        # 常用指令 (make tidy, lint, test 等)
 ├── go.mod
 └── go.sum

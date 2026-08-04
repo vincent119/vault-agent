@@ -4,7 +4,7 @@
 
 - [x] **Phase 1: 專案基礎建設與初始化**
   - [x] 建立基本的資料夾結構 (`cmd/vault-agent/`, `internal/`, `configs/`, `deployments/kustomize/`, `docs/`)
-  - [x] 建立 `go.mod` (指定 Go 1.25.6) 與 `go.sum`
+  - [x] 建立 `go.mod`（指定 Go 1.26.5）與 `go.sum`
   - [x] 建立基礎檔案：`.gitignore`、`Makefile`、`README.md`
   - [x] 建立並配置設定檔模組 (`viper` + `godotenv`)，支援 OS Env 優先與 YAML 作為備援，範例 `.env.example`, `configs/config.sample.yaml`
 
@@ -41,7 +41,7 @@
   - [x] 透過 `signal.NotifyContext` 實作 SIGTERM/SIGINT 優雅關機 (30s timeout)
 
 - [x] **Phase 8: 部署、建置與文件**
-  - [x] 撰寫 Multi-stage `Dockerfile` (golang:1.25 + distroless 最小映像)
+  - [x] 撰寫 Multi-stage `Dockerfile`（Chainguard Go builder + distroless 最小映像）
   - [x] 建立 `deployments/kustomize/base/` 目錄：`deployment.yaml`, `service.yaml`, `rbac.yaml`, `webhook.yaml`, `kustomization.yaml`
   - [ ] 撰寫 `deployments/kustomize/overlays/prod/` 生產環境覆寫設定
   - [ ] 補充文件：API 說明、Annotation 格式、安裝指引於 `docs/` 或 `README.md`

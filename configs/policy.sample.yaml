@@ -1,0 +1,19 @@
+version: v1
+webhook_rules:
+  - id: tenant-default
+    namespace_globs:
+      - team-*
+    service_accounts:
+      - app
+    resources:
+      - backend: vault
+        path_prefix_templates:
+          - teams/{{namespace}}/
+sync_rules:
+  - id: tenant-sync
+    namespace_globs:
+      - team-*
+    resources:
+      - backend: vault
+        path_prefix_templates:
+          - teams/{{namespace}}/

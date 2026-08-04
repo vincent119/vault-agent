@@ -13,12 +13,32 @@ import (
 
 // syncMockFetcher 是 domain.SecretFetcher 的測試替身（避免與 mutate test 的 mockFetcher 衝突）。
 type syncMockFetcher struct {
-	data map[string]string
-	err  error
+	data  map[string]string
+	err   error
+	calls int
 }
 
 func (s *syncMockFetcher) FetchSecret(_ context.Context, _ string, _ []string) (map[string]string, error) {
+	s.calls++
 	return s.data, s.err
+}
+
+func TestSyncWorker_UnauthorizedReferenceDoesNotFetchOrUpdate(t *testing.T) {
+	fetcher := &syncMockFetcher{data: map[string]string{"KEY": "value"}}
+	repo := &mockK8sRepo{secrets: []corev1.Secret{{ObjectMeta: metav1.ObjectMeta{
+		Name: "secret", Namespace: "team-a", Annotations: map[string]string{
+			domain.AnnotationPath: "teams/team-b/db", domain.AnnotationBackend: "vault",
+		},
+	}}}}
+	policy := &domain.Policy{Version: "v1", SyncRules: []domain.PolicyRule{{
+		ID: "team-a", Namespaces: []string{"team-a"}, Resources: []domain.ResourceRule{{Backend: "vault", PathPrefixes: []string{"teams/team-a/"}}},
+	}}}
+	w := NewSyncWorkerUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, repo, "", time.Second,
+		AuthorizationOptions{Enabled: true, Authorizer: domain.NewPolicyAuthorizer(policy)})
+	w.syncOnce(context.Background())
+	if fetcher.calls != 0 || len(repo.updated) != 0 {
+		t.Fatalf("未授權同步不得 fetch/update，fetch=%d update=%d", fetcher.calls, len(repo.updated))
+	}
 }
 
 // mockK8sRepo 是 K8sSecretRepo 的測試替身，記錄所有 UpdateSecret 呼叫。
@@ -85,7 +105,7 @@ func TestSyncOnce_SkipsWhenValuesIdentical(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Annotations: map[string]string{
 						domain.AnnotationInject: "true",
-						domain.AnnotationPath:  "myapp/config",
+						domain.AnnotationPath:   "myapp/config",
 					},
 				},
 				Data: map[string][]byte{"DB_PASS": []byte("same")},

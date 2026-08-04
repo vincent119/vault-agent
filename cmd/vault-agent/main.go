@@ -3,8 +3,12 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"fmt"
 	"net/http"
+	"os"
 	"time"
 
 	"vault-agent/internal/configs"
@@ -114,7 +118,20 @@ func main() {
 	fetchers["aws"] = awsClient
 
 	// 6. Application 層
-	mutateUC := application.NewMutateUseCase(fetchers)
+	var authorizer domain.SecretAuthorizer
+	if cfg.Authorization.Enabled {
+		policy, err := domain.LoadPolicy(cfg.Authorization.PolicyFile, cfg.Authorization.PolicyDir)
+		if err != nil {
+			log.Fatal("載入 workload policy 失敗", zap.Error(err))
+		}
+		authorizer = domain.NewPolicyAuthorizer(policy)
+		metrics.AuthorizationEnforcementEnabled.Set(1)
+	} else {
+		log.Warn("workload authorization 已停用，外部後端 policy 是唯一的 path 授權邊界")
+		metrics.AuthorizationEnforcementEnabled.Set(0)
+	}
+	authzOptions := application.AuthorizationOptions{Enabled: cfg.Authorization.Enabled, Authorizer: authorizer}
+	mutateUC := application.NewMutateUseCase(fetchers, authzOptions)
 	var syncWorker *application.SyncWorkerUseCase
 	if k8sRepo != nil {
 		log.Info("sync worker enabled")
@@ -123,35 +140,44 @@ func main() {
 			k8sRepo,
 			cfg.K8s.Namespace,
 			time.Duration(cfg.Sync.IntervalSeconds)*time.Second,
+			authzOptions,
 		)
 	} else {
 		log.Info("sync worker disabled")
 	}
 
-	// 7. HTTP 路由與 Server
+	// 7. 分離 Webhook 與維運路由
 	metrics.InitMetrics()
-	mux := http.NewServeMux()
-	mux.Handle("/mutate", delivery.NewWebhookHandler(mutateUC))
+	authenticator, webhookTLS, err := buildWebhookSecurity(cfg)
+	if err != nil {
+		log.Fatal("建立 webhook 安全設定失敗", zap.Error(err))
+	}
+	webhookMux := http.NewServeMux()
+	webhookMux.Handle("/mutate", delivery.NewWebhookHandler(mutateUC, authenticator))
+	operationsMux := http.NewServeMux()
 	if cfg.Metrics.Enabled {
 		if cfg.Metrics.BasicAuth != "" {
 			log.Info("metrics enabled (basic auth)")
 		} else {
 			log.Info("metrics enabled")
 		}
-		mux.Handle("/metrics", metrics.WrapWithBasicAuth(promhttp.Handler(), cfg.Metrics.BasicAuth))
+		operationsMux.Handle("/metrics", metrics.WrapWithBasicAuth(promhttp.Handler(), cfg.Metrics.BasicAuth))
 	} else {
 		log.Info("metrics disabled")
 	}
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	operationsMux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	operationsMux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 
-	srv := &http.Server{
-		Addr:              cfg.App.Addr(),
-		Handler:           mux,
+	webhookServer := &http.Server{
+		Addr:              fmt.Sprintf(":%d", cfg.Webhook.Port),
+		Handler:           webhookMux,
+		TLSConfig:         webhookTLS,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
-		IdleTimeout:      120 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
+	operationsServer := &http.Server{Addr: fmt.Sprintf(":%d", cfg.Operations.Port), Handler: operationsMux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 
 	// 8. 組裝 graceful 主任務：啟動 Sync Worker（若有）+ HTTP Server，等候訊號
 	tlsCfg := cfg.TLS
@@ -159,20 +185,16 @@ func main() {
 		if syncWorker != nil {
 			go syncWorker.Run(ctx)
 		}
-		errCh := make(chan error, 1)
-		go func() {
-			var serveErr error
-			if tlsCfg.CertFile != "" && tlsCfg.KeyFile != "" {
-				serveErr = srv.ListenAndServeTLS(tlsCfg.CertFile, tlsCfg.KeyFile)
-			} else {
-				serveErr = srv.ListenAndServe()
-			}
+		errCh := make(chan error, 2)
+		serve := func(run func() error) {
+			serveErr := run()
 			if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 				errCh <- serveErr
 			}
-			close(errCh)
-		}()
-		log.Info("server listening", zap.String("addr", srv.Addr))
+		}
+		go serve(func() error { return webhookServer.ListenAndServeTLS(tlsCfg.CertFile, tlsCfg.KeyFile) })
+		go serve(operationsServer.ListenAndServe)
+		log.Info("servers listening", zap.String("webhook.addr", webhookServer.Addr), zap.String("operations.addr", operationsServer.Addr))
 		select {
 		case err := <-errCh:
 			return err
@@ -192,12 +214,12 @@ func main() {
 		}))
 	}
 	opts = append(opts, graceful.WithCleanup(func(ctx context.Context) error {
-		log.Info("shutting down server...")
-		if err := srv.Shutdown(ctx); err != nil {
-			_ = srv.Close()
+		log.Info("正在關閉 HTTP servers")
+		if err := webhookServer.Shutdown(ctx); err != nil {
+			_ = webhookServer.Close()
 			return err
 		}
-		return nil
+		return operationsServer.Shutdown(ctx)
 	}))
 
 	if err := graceful.Run(task, opts...); err != nil {
@@ -205,4 +227,29 @@ func main() {
 		// graceful 已執行完 cleanup，這裡只負責 exit code
 	}
 	log.Info("server exited")
+}
+
+func buildWebhookSecurity(cfg *configs.Config) (delivery.RequestAuthenticator, *tls.Config, error) {
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	switch cfg.Webhook.AuthMode {
+	case "disabled":
+		return delivery.DisabledAuthenticator{}, tlsConfig, nil
+	case "bearer":
+		authenticator, err := delivery.NewBearerAuthenticator(cfg.Webhook.BearerTokenFile)
+		return authenticator, tlsConfig, err
+	case "mtls":
+		pem, err := os.ReadFile(cfg.Webhook.ClientCAFile)
+		if err != nil {
+			return nil, nil, fmt.Errorf("讀取 webhook client CA: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, nil, fmt.Errorf("webhook client CA 不含有效憑證")
+		}
+		tlsConfig.ClientCAs = pool
+		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
+		return delivery.NewMTLSAuthenticator(cfg.Webhook.AllowedPrincipals), tlsConfig, nil
+	default:
+		return nil, nil, fmt.Errorf("未知 webhook auth mode")
+	}
 }

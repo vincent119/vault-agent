@@ -40,3 +40,18 @@ telemetry:
 metrics:
   enabled: true
   basic_auth: "" # 非空時為 "user:password"，對 /metrics 啟用 Basic Auth
+
+webhook:
+  port: 8443
+  auth_mode: disabled # production 必須改為 mtls 或 bearer
+  client_ca_file: ""
+  allowed_principals: []
+  bearer_token_file: ""
+
+operations:
+  port: 8081
+
+authorization:
+  enabled: true
+  policy_file: /etc/vault-agent/policy/policy.yaml
+  policy_dir: "" # 與 policy_file 二擇一

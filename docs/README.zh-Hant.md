@@ -167,3 +167,7 @@ kubectl apply -k deployments/kustomize/base
 ## 10. Docker
 
 本專案使用 multi-stage build，並以固定 digest 的 Chainguard 映像降低 CVE 風險，詳見 `Dockerfile`。
+
+## 11. Webhook 安全邊界
+
+Webhook 機密讀取依序執行 caller authentication、AdmissionReview validation 與選配的 workload authorization。`authorization.enabled` 預設為 `true`；policy 可由單一 `policy_file` 或多檔 `policy_dir` 載入。RBAC 僅應透過受管 namespace 的 RoleBinding 授予 Secret `list/update`。

@@ -27,14 +27,14 @@ webhooks:
     rules:
       - apiGroups: [""]
         apiVersions: ["v1"]
-        operations: ["CREATE", "UPDATE"]
+        operations: ["CREATE"]
         resources: ["pods"]
         scope: "Namespaced"
     clientConfig:
       service:
         namespace: "vault-agent"
         name: "vault-agent"
-        port: 8080
+        port: 443
         path: "/mutate"
     admissionReviewVersions: ["v1"]
     sideEffects: None

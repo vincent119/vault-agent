@@ -27,6 +27,7 @@ type SyncWorkerUseCase struct {
 	namespace     string
 	syncInterval  time.Duration
 	labelSelector string
+	authorization AuthorizationOptions
 }
 
 // NewSyncWorkerUseCase 建立 SyncWorkerUseCase。
@@ -35,14 +36,19 @@ func NewSyncWorkerUseCase(
 	k8s K8sSecretRepo,
 	namespace string,
 	syncInterval time.Duration,
+	options ...AuthorizationOptions,
 ) *SyncWorkerUseCase {
-	return &SyncWorkerUseCase{
+	uc := &SyncWorkerUseCase{
 		fetchers:      fetchers,
 		k8s:           k8s,
 		namespace:     namespace,
 		syncInterval:  syncInterval,
 		labelSelector: domain.AnnotationInject + "=true",
 	}
+	if len(options) > 0 {
+		uc.authorization = options[0]
+	}
+	return uc
 }
 
 // Run 啟動定時輪詢。監聽 ctx.Done() 以支援優雅關機。
@@ -104,6 +110,15 @@ func (uc *SyncWorkerUseCase) syncSecret(ctx context.Context, secret *corev1.Secr
 	}
 	if ref == nil {
 		return nil
+	}
+	if uc.authorization.Enabled {
+		if uc.authorization.Authorizer == nil {
+			return fmt.Errorf("workload authorization 未正確初始化")
+		}
+		decision := uc.authorization.Authorizer.AuthorizeSync(secret.Namespace, *ref)
+		if !decision.Allowed {
+			return fmt.Errorf("workload 無權同步指定機密: %s", decision.Reason)
+		}
 	}
 
 	fetcher, ok := uc.fetchers[ref.Backend]

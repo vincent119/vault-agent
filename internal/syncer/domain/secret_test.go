@@ -39,7 +39,7 @@ func TestParseSecretRef(t *testing.T) {
 			name: "custom aws backend",
 			annotations: map[string]string{
 				domain.AnnotationBackend: "aws",
-				domain.AnnotationPath:   "prod/myapp",
+				domain.AnnotationPath:    "prod/myapp",
 			},
 			wantBackend: "aws",
 			wantPath:    "prod/myapp",
@@ -48,7 +48,7 @@ func TestParseSecretRef(t *testing.T) {
 			name: "inject=false still parses if path present",
 			annotations: map[string]string{
 				domain.AnnotationInject: "false",
-				domain.AnnotationPath:  "myapp/config",
+				domain.AnnotationPath:   "myapp/config",
 			},
 			wantBackend: "vault",
 			wantPath:    "myapp/config",

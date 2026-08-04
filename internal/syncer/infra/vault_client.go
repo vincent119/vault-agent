@@ -16,7 +16,7 @@ import (
 // VaultClient 實作 domain.SecretFetcher 介面，從 HashiCorp Vault 讀取機密資料。
 type VaultClient struct {
 	client    *vault.Client
-	mountPath string // KV v2 mount 名稱，如 "secret"
+	mountPath string                     // KV v2 mount 名稱，如 "secret"
 	k8sAuth   *kubernetes.KubernetesAuth // 非 nil 時支援 token 過期後自動重新認證
 }
 

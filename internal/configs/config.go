@@ -11,15 +11,18 @@ import (
 // Config 包含所有系統設定。
 // 優先順序：OS Env > config.yaml > 預設值
 type Config struct {
-	App       AppConfig       `mapstructure:"app"`
-	Log       LogConfig       `mapstructure:"log"`
-	Vault     VaultConfig     `mapstructure:"vault"`
-	AWS       AWSConfig       `mapstructure:"aws"`
-	K8s       K8sConfig       `mapstructure:"k8s"`
-	Sync      SyncConfig      `mapstructure:"sync"`
-	Telemetry TelemetryConfig `mapstructure:"telemetry"`
-	Metrics   MetricsConfig   `mapstructure:"metrics"`
-	TLS       TLSConfig       `mapstructure:"tls"`
+	App           AppConfig           `mapstructure:"app"`
+	Log           LogConfig           `mapstructure:"log"`
+	Vault         VaultConfig         `mapstructure:"vault"`
+	AWS           AWSConfig           `mapstructure:"aws"`
+	K8s           K8sConfig           `mapstructure:"k8s"`
+	Sync          SyncConfig          `mapstructure:"sync"`
+	Telemetry     TelemetryConfig     `mapstructure:"telemetry"`
+	Metrics       MetricsConfig       `mapstructure:"metrics"`
+	TLS           TLSConfig           `mapstructure:"tls"`
+	Webhook       WebhookConfig       `mapstructure:"webhook"`
+	Operations    OperationsConfig    `mapstructure:"operations"`
+	Authorization AuthorizationConfig `mapstructure:"authorization"`
 }
 
 type AppConfig struct {
@@ -32,14 +35,14 @@ type AppConfig struct {
 // 可由 config.yaml 的 log 區塊或環境變數 LOG_* 載入。
 type LogConfig struct {
 	Level         string   `mapstructure:"level"`          // debug, info, warn, error, fatal
-	Format        string   `mapstructure:"format"`        // json, console
+	Format        string   `mapstructure:"format"`         // json, console
 	Outputs       []string `mapstructure:"outputs"`        // console, file
 	LogPath       string   `mapstructure:"log_path"`       // 檔案輸出目錄
 	FileName      string   `mapstructure:"file_name"`      // 檔案名稱（空則依日期）
 	AddCaller     bool     `mapstructure:"add_caller"`     // 是否顯示 caller
 	AddStacktrace bool     `mapstructure:"add_stacktrace"` // 是否在 error 時輸出 stack
-	Development   bool     `mapstructure:"development"`   // 開發模式（較詳細）
-	ColorEnabled  bool     `mapstructure:"color_enabled"` // console 是否上色
+	Development   bool     `mapstructure:"development"`    // 開發模式（較詳細）
+	ColorEnabled  bool     `mapstructure:"color_enabled"`  // console 是否上色
 }
 
 // Addr 回傳 HTTP 監聽地址字串，如 ":8080"
@@ -53,7 +56,7 @@ func (a AppConfig) Addr() string {
 
 type VaultConfig struct {
 	Address   string `mapstructure:"address"`
-	Token     string `mapstructure:"token"` // 靜態 token；與 Kubernetes 認證二擇一
+	Token     string `mapstructure:"token"`      // 靜態 token；與 Kubernetes 認證二擇一
 	MountPath string `mapstructure:"mount_path"` // KV v2 mount 名稱，預設 "secret"
 	// Kubernetes 認證：當 Token 為空時使用。與 vault-py 對齊：auth_path 即 Vault 內 K8s auth mount 路徑（如 im-devops-eks）
 	AuthK8sPath string `mapstructure:"auth_k8s_path"` // 例：im-devops-eks、kubernetes
@@ -97,7 +100,7 @@ type TelemetryConfig struct {
 // MetricsConfig Prometheus 指標相關設定
 type MetricsConfig struct {
 	// Enabled 為 true 時才暴露 /metrics
-	Enabled  bool   `mapstructure:"enabled"`
+	Enabled   bool   `mapstructure:"enabled"`
 	BasicAuth string `mapstructure:"basic_auth"` // 非空時為 "user:password"，對 /metrics 啟用 Basic Auth
 }
 
@@ -105,6 +108,70 @@ type MetricsConfig struct {
 type TLSConfig struct {
 	CertFile string `mapstructure:"cert_file"`
 	KeyFile  string `mapstructure:"key_file"`
+}
+
+// WebhookConfig 定義機密注入端點的監聽與呼叫端認證設定。
+type WebhookConfig struct {
+	Port              int      `mapstructure:"port"`
+	AuthMode          string   `mapstructure:"auth_mode"`
+	ClientCAFile      string   `mapstructure:"client_ca_file"`
+	AllowedPrincipals []string `mapstructure:"allowed_principals"`
+	BearerTokenFile   string   `mapstructure:"bearer_token_file"`
+}
+
+// OperationsConfig 定義 health、readiness 與 metrics 的監聽設定。
+type OperationsConfig struct {
+	Port int `mapstructure:"port"`
+}
+
+// AuthorizationConfig 定義 workload policy 的開關與互斥載入來源。
+type AuthorizationConfig struct {
+	Enabled    bool   `mapstructure:"enabled"`
+	PolicyFile string `mapstructure:"policy_file"`
+	PolicyDir  string `mapstructure:"policy_dir"`
+}
+
+// Validate 驗證安全性相關的設定組合，避免啟動後降級為不安全模式。
+func (c *Config) Validate() error {
+	if c.Webhook.Port < 1 || c.Webhook.Port > 65535 {
+		return fmt.Errorf("webhook port 必須介於 1 到 65535")
+	}
+	if c.Operations.Port < 1 || c.Operations.Port > 65535 {
+		return fmt.Errorf("operations port 必須介於 1 到 65535")
+	}
+	if c.Webhook.Port == c.Operations.Port {
+		return fmt.Errorf("webhook 與 operations port 不得相同")
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(c.Webhook.AuthMode))
+	switch mode {
+	case "disabled":
+		if strings.EqualFold(c.App.Env, "prod") {
+			return fmt.Errorf("production 不允許停用 webhook 呼叫端認證")
+		}
+	case "mtls":
+		if strings.TrimSpace(c.Webhook.ClientCAFile) == "" {
+			return fmt.Errorf("mtls 模式必須設定 webhook.client_ca_file")
+		}
+		if len(c.Webhook.AllowedPrincipals) == 0 {
+			return fmt.Errorf("mtls 模式必須設定 webhook.allowed_principals")
+		}
+	case "bearer":
+		if strings.TrimSpace(c.Webhook.BearerTokenFile) == "" {
+			return fmt.Errorf("bearer 模式必須設定 webhook.bearer_token_file")
+		}
+	default:
+		return fmt.Errorf("不支援的 webhook.auth_mode: %s", c.Webhook.AuthMode)
+	}
+	c.Webhook.AuthMode = mode
+
+	if c.Authorization.PolicyFile != "" && c.Authorization.PolicyDir != "" {
+		return fmt.Errorf("authorization.policy_file 與 policy_dir 不得同時設定")
+	}
+	if c.Authorization.Enabled && c.Authorization.PolicyFile == "" && c.Authorization.PolicyDir == "" {
+		return fmt.Errorf("authorization 啟用時必須設定 policy_file 或 policy_dir")
+	}
+	return nil
 }
 
 func LoadConfig() (*Config, error) {
@@ -151,6 +218,15 @@ func LoadConfig() (*Config, error) {
 	_ = v.BindEnv("metrics.basic_auth", "METRICS_BASIC_AUTH")
 	_ = v.BindEnv("tls.cert_file", "TLS_CERT_FILE")
 	_ = v.BindEnv("tls.key_file", "TLS_KEY_FILE")
+	_ = v.BindEnv("webhook.port", "WEBHOOK_PORT")
+	_ = v.BindEnv("webhook.auth_mode", "WEBHOOK_AUTH_MODE")
+	_ = v.BindEnv("webhook.client_ca_file", "WEBHOOK_CLIENT_CA_FILE")
+	_ = v.BindEnv("webhook.allowed_principals", "WEBHOOK_ALLOWED_PRINCIPALS")
+	_ = v.BindEnv("webhook.bearer_token_file", "WEBHOOK_BEARER_TOKEN_FILE")
+	_ = v.BindEnv("operations.port", "OPERATIONS_PORT")
+	_ = v.BindEnv("authorization.enabled", "AUTHORIZATION_ENABLED")
+	_ = v.BindEnv("authorization.policy_file", "AUTHORIZATION_POLICY_FILE")
+	_ = v.BindEnv("authorization.policy_dir", "AUTHORIZATION_POLICY_DIR")
 
 	// 設定預設值須在 ReadInConfig 之前，確保邏輯明確
 	v.SetDefault("app.port", 8080)
@@ -167,6 +243,10 @@ func LoadConfig() (*Config, error) {
 	v.SetDefault("telemetry.otlp_transport", "grpc")
 	v.SetDefault("telemetry.otlp_compression", "none")
 	v.SetDefault("metrics.enabled", true)
+	v.SetDefault("webhook.port", 8443)
+	v.SetDefault("webhook.auth_mode", "disabled")
+	v.SetDefault("operations.port", 8081)
+	v.SetDefault("authorization.enabled", true)
 
 	// 嘗試讀取 config 檔案；找不到時允許只依賴 OS / K8s Env 繼續執行
 	if err := v.ReadInConfig(); err != nil {
@@ -178,6 +258,9 @@ func LoadConfig() (*Config, error) {
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshal config: %w", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("validate config: %w", err)
 	}
 	return &cfg, nil
 }

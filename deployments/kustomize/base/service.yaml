@@ -7,6 +7,6 @@ spec:
   selector:
     app: vault-agent
   ports:
-    - name: vault-agent
-      port: 8080
-      targetPort: https
+    - name: webhook
+      port: 443
+      targetPort: webhook

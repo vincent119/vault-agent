@@ -124,3 +124,9 @@ spec:
 背景同步 Worker 會掃描帶有 label `inject-vault-agent=true` 的 Secret，並使用 **同一組 annotations**（backend/path/keys）重新拉取並覆寫 `Secret.Data`。
 
 > Sync Worker 仍以 label 進行掃描過濾（見程式碼內 selector：`inject-vault-agent=true`）。
+
+## Workload policy
+
+authorization 啟用時，annotation 只代表機密引用要求，不代表已獲授權。vault-agent 會依 namespace、Pod ServiceAccount、backend、path 與 keys 判斷；未匹配規則時在外部 fetch 前拒絕。
+
+大量 namespace 可使用 `namespace_globs` 搭配 `path_prefix_templates`，例如 `teams/{{namespace}}/`。單檔與目錄規則格式相同，完整範例見 `configs/policy.sample.yaml`。

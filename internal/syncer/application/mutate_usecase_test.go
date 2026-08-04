@@ -16,12 +16,48 @@ import (
 
 // mockFetcher 是 domain.SecretFetcher 的測試替身。
 type mockFetcher struct {
-	data map[string]string
-	err  error
+	data  map[string]string
+	err   error
+	calls int
 }
 
 func (m *mockFetcher) FetchSecret(_ context.Context, _ string, _ []string) (map[string]string, error) {
+	m.calls++
 	return m.data, m.err
+}
+
+func TestMutateUseCase_UnauthorizedPathDoesNotFetch(t *testing.T) {
+	fetcher := &mockFetcher{data: map[string]string{"KEY": "value"}}
+	policy := &domain.Policy{Version: "v1", WebhookRules: []domain.PolicyRule{{
+		ID: "team-a", Namespaces: []string{"team-a"}, ServiceAccounts: []string{"app"},
+		Resources: []domain.ResourceRule{{Backend: "vault", PathPrefixes: []string{"teams/team-a/"}}},
+	}}}
+	uc := NewMutateUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, AuthorizationOptions{
+		Enabled: true, Authorizer: domain.NewPolicyAuthorizer(policy),
+	})
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Annotations: map[string]string{
+		domain.AnnotationInject: "true", domain.AnnotationPath: "teams/team-b/db",
+	}}, Spec: corev1.PodSpec{ServiceAccountName: "app", Containers: []corev1.Container{{Name: "app"}}}}
+	if _, err := uc.Execute(context.Background(), podAdmissionRequest(t, pod)); err == nil {
+		t.Fatal("未授權 path 預期失敗")
+	}
+	if fetcher.calls != 0 {
+		t.Fatalf("未授權請求不得 fetch，calls=%d", fetcher.calls)
+	}
+}
+
+func TestMutateUseCase_AuthorizationDisabledBypassesPolicyOnly(t *testing.T) {
+	fetcher := &mockFetcher{data: map[string]string{"KEY": "value"}}
+	uc := NewMutateUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, AuthorizationOptions{Enabled: false})
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Annotations: map[string]string{
+		domain.AnnotationInject: "true", domain.AnnotationPath: "any/path",
+	}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}}}
+	if _, err := uc.Execute(context.Background(), podAdmissionRequest(t, pod)); err != nil {
+		t.Fatal(err)
+	}
+	if fetcher.calls != 1 {
+		t.Fatalf("停用 authorization 時預期 fetch 一次，calls=%d", fetcher.calls)
+	}
 }
 
 // podAdmissionRequest 將 corev1.Pod 序列化為 AdmissionRequest。
@@ -137,7 +173,7 @@ func TestExecute_UnknownBackendReturnsError(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Annotations: map[string]string{
 				domain.AnnotationInject:  "true",
-				domain.AnnotationPath:   "myapp/config",
+				domain.AnnotationPath:    "myapp/config",
 				domain.AnnotationBackend: "unknown",
 			},
 		},
@@ -158,7 +194,7 @@ func TestExecute_FetchErrorPropagates(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Annotations: map[string]string{
 				domain.AnnotationInject: "true",
-				domain.AnnotationPath:  "myapp/config",
+				domain.AnnotationPath:   "myapp/config",
 			},
 		},
 	}
@@ -180,7 +216,7 @@ func TestExecute_SingleContainerNilEnv(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Annotations: map[string]string{
 				domain.AnnotationInject: "true",
-				domain.AnnotationPath:  "myapp/config",
+				domain.AnnotationPath:   "myapp/config",
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -210,7 +246,7 @@ func TestExecute_MultiContainer(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Annotations: map[string]string{
 				domain.AnnotationInject: "true",
-				domain.AnnotationPath:  "myapp/config",
+				domain.AnnotationPath:   "myapp/config",
 			},
 		},
 		Spec: corev1.PodSpec{

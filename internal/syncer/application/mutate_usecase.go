@@ -25,12 +25,17 @@ type jsonPatch struct {
 
 // MutateUseCase 處理 K8s Mutating Webhook 的核心流程。
 type MutateUseCase struct {
-	fetchers map[string]domain.SecretFetcher // key: backend 名稱 (vault/aws)
+	fetchers      map[string]domain.SecretFetcher // key: backend 名稱 (vault/aws)
+	authorization AuthorizationOptions
 }
 
 // NewMutateUseCase 建立 MutateUseCase，注入所有可用的 SecretFetcher 實作。
-func NewMutateUseCase(fetchers map[string]domain.SecretFetcher) *MutateUseCase {
-	return &MutateUseCase{fetchers: fetchers}
+func NewMutateUseCase(fetchers map[string]domain.SecretFetcher, options ...AuthorizationOptions) *MutateUseCase {
+	uc := &MutateUseCase{fetchers: fetchers}
+	if len(options) > 0 {
+		uc.authorization = options[0]
+	}
+	return uc
 }
 
 // Execute 解析 AdmissionReview 並回傳注入機密後的 JSON Patch bytes。
@@ -55,6 +60,26 @@ func (uc *MutateUseCase) Execute(ctx context.Context, req *admissionv1.Admission
 	if ref == nil {
 		zlogger.DebugContext(ctx, "mutate skipped, no path")
 		return []byte("[]"), nil
+	}
+	if uc.authorization.Enabled {
+		if uc.authorization.Authorizer == nil {
+			return nil, fmt.Errorf("workload authorization 未正確初始化")
+		}
+		namespace := req.Namespace
+		if namespace == "" {
+			namespace = pod.Namespace
+		}
+		serviceAccount := pod.Spec.ServiceAccountName
+		if serviceAccount == "" {
+			serviceAccount = "default"
+		}
+		decision := uc.authorization.Authorizer.AuthorizeWebhook(domain.WorkloadIdentity{
+			Namespace:      namespace,
+			ServiceAccount: serviceAccount,
+		}, *ref)
+		if !decision.Allowed {
+			return nil, fmt.Errorf("workload 無權讀取指定機密: %s", decision.Reason)
+		}
 	}
 
 	fetcher, ok := uc.fetchers[ref.Backend]

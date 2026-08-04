@@ -7,10 +7,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 
 	"vault-agent/internal/syncer/delivery"
@@ -20,10 +23,24 @@ import (
 type mockMutator struct {
 	patch []byte
 	err   error
+	calls int
 }
 
 func (m *mockMutator) Execute(_ context.Context, _ *admissionv1.AdmissionRequest) ([]byte, error) {
+	m.calls++
 	return m.patch, m.err
+}
+
+type allowAuthenticator struct{}
+
+func (allowAuthenticator) Authenticate(*http.Request) (delivery.CallerIdentity, error) {
+	return delivery.CallerIdentity{Method: "test", Principal: "test"}, nil
+}
+
+type denyAuthenticator struct{}
+
+func (denyAuthenticator) Authenticate(*http.Request) (delivery.CallerIdentity, error) {
+	return delivery.CallerIdentity{}, errors.New("拒絕")
 }
 
 // makeReviewBody 建立含有指定 UID 的 AdmissionReview JSON。
@@ -34,7 +51,12 @@ func makeReviewBody(uid string) []byte {
 			Kind:       "AdmissionReview",
 		},
 		Request: &admissionv1.AdmissionRequest{
-			UID: types.UID(uid),
+			UID:       types.UID(uid),
+			Namespace: "default",
+			Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "Pod"},
+			Resource:  metav1.GroupVersionResource{Version: "v1", Resource: "pods"},
+			Operation: admissionv1.Create,
+			Object:    runtime.RawExtension{Raw: []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"namespace":"default"}}`)},
 		},
 	}
 	b, _ := json.Marshal(r)
@@ -42,7 +64,7 @@ func makeReviewBody(uid string) []byte {
 }
 
 func newHandler(m delivery.Mutator) *delivery.WebhookHandler {
-	return delivery.NewWebhookHandler(m)
+	return delivery.NewWebhookHandler(m, allowAuthenticator{})
 }
 
 func TestWebhookHandler_MethodNotAllowed(t *testing.T) {
@@ -64,6 +86,48 @@ func TestWebhookHandler_BadRequestBody(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("status = %d, want %d", w.Code, http.StatusBadRequest)
+	}
+}
+
+func TestWebhookHandler_UnauthenticatedRequestDoesNotFetch(t *testing.T) {
+	m := &mockMutator{}
+	h := delivery.NewWebhookHandler(m, denyAuthenticator{})
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/mutate", bytes.NewBuffer(makeReviewBody("uid-auth")))
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusUnauthorized || m.calls != 0 {
+		t.Fatalf("status=%d calls=%d，預期未認證且不呼叫 mutator", w.Code, m.calls)
+	}
+}
+
+func TestWebhookHandler_InvalidAdmissionReviewDoesNotFetch(t *testing.T) {
+	m := &mockMutator{}
+	h := newHandler(m)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/mutate", bytes.NewBufferString(`{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview"}`))
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest || m.calls != 0 {
+		t.Fatalf("status=%d calls=%d，預期契約錯誤且不呼叫 mutator", w.Code, m.calls)
+	}
+}
+
+func TestBearerAuthenticator(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(path, []byte("secret-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := delivery.NewBearerAuthenticator(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/mutate", nil)
+	r.Header.Set("Authorization", "Bearer secret-token")
+	if _, err := auth.Authenticate(r); err != nil {
+		t.Fatalf("合法 token 驗證失敗：%v", err)
+	}
+	r.Header.Set("Authorization", "Bearer wrong-token")
+	if _, err := auth.Authenticate(r); err == nil {
+		t.Fatal("錯誤 token 不得通過")
 	}
 }
 

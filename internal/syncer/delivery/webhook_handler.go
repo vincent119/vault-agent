@@ -4,11 +4,14 @@ package delivery
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/google/uuid"
 	"github.com/vincent119/zlogger"
 	admissionv1 "k8s.io/api/admission/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -24,18 +27,27 @@ type Mutator interface {
 
 // WebhookHandler 實作 /mutate HTTP endpoint 的請求解析與回應。
 type WebhookHandler struct {
-	mutator Mutator
+	mutator       Mutator
+	authenticator RequestAuthenticator
 }
 
 // NewWebhookHandler 建立 WebhookHandler。
-func NewWebhookHandler(mutator Mutator) *WebhookHandler {
-	return &WebhookHandler{mutator: mutator}
+func NewWebhookHandler(mutator Mutator, authenticator RequestAuthenticator) *WebhookHandler {
+	return &WebhookHandler{mutator: mutator, authenticator: authenticator}
 }
 
 // ServeHTTP 實作 http.Handler 介面。
 func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if h.authenticator == nil {
+		http.Error(w, "服務未設定呼叫端認證", http.StatusServiceUnavailable)
+		return
+	}
+	if _, err := h.authenticator.Authenticate(r); err != nil {
+		http.Error(w, "未通過呼叫端認證", http.StatusUnauthorized)
 		return
 	}
 
@@ -54,6 +66,11 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	if err := validateAdmissionReview(&review); err != nil {
+		zlogger.WarnContext(ctx, "AdmissionReview 契約驗證失敗", zlogger.Err(err))
+		http.Error(w, "AdmissionReview 格式無效", http.StatusBadRequest)
+		return
+	}
 
 	patch, err := h.mutator.Execute(ctx, review.Request)
 	if err != nil {
@@ -66,7 +83,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			UID:     review.Request.UID,
 			Allowed: false,
 			Result: &metav1.Status{
-				Message: err.Error(),
+				Message: "機密注入失敗",
 			},
 		}
 		writeAdmissionReview(w, review.TypeMeta, resp)
@@ -75,6 +92,36 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	metrics.MutateRequestsTotal.WithLabelValues("success").Inc()
 	writeAdmissionReview(w, review.TypeMeta, buildAdmissionResponse(review.Request.UID, patch))
+}
+
+func validateAdmissionReview(review *admissionv1.AdmissionReview) error {
+	if review.APIVersion != "admission.k8s.io/v1" || review.Kind != "AdmissionReview" {
+		return errors.New("apiVersion 或 kind 無效")
+	}
+	req := review.Request
+	if req == nil || req.UID == "" || len(req.Object.Raw) == 0 {
+		return errors.New("request、uid 或 object 不得為空")
+	}
+	if req.Resource.Group != "" || req.Resource.Version != "v1" || req.Resource.Resource != "pods" {
+		return errors.New("resource 必須為 core/v1 pods")
+	}
+	if req.Kind.Group != "" || req.Kind.Version != "v1" || req.Kind.Kind != "Pod" {
+		return errors.New("kind 必須為 core/v1 Pod")
+	}
+	if req.Operation != admissionv1.Create {
+		return errors.New("operation 必須為 CREATE")
+	}
+	if req.Namespace == "" {
+		return errors.New("namespace 不得為空")
+	}
+	var pod corev1.Pod
+	if err := json.Unmarshal(req.Object.Raw, &pod); err != nil {
+		return fmt.Errorf("pod object 無效: %w", err)
+	}
+	if pod.Namespace != "" && pod.Namespace != req.Namespace {
+		return errors.New("request 與 Pod namespace 不一致")
+	}
+	return nil
 }
 
 // buildAdmissionResponse 建立帶有 JSON Patch 的 AdmissionResponse。

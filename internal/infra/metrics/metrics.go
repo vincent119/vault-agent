@@ -38,6 +38,12 @@ var (
 		},
 		[]string{"backend"}, // 例: vault, aws
 	)
+
+	// AuthorizationEnforcementEnabled 表示 workload policy 是否強制執行。
+	AuthorizationEnforcementEnabled = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "vault_agent_authorization_enforcement_enabled",
+		Help: "Whether workload authorization policy enforcement is enabled",
+	})
 )
 
 // InitMetrics 預先初始化所有已知 label 組合，確保指標在首次請求前即出現於 /metrics。

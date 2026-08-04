@@ -13,6 +13,7 @@ resources:
   - issuer-ca.yaml
   - certificate.yaml
   - service_account.yaml
+  - policy.yaml
   - rbac.yaml
   - admission.yaml
   - deployment.yaml

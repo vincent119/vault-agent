@@ -1,0 +1,12 @@
+version: v1
+webhook_rules:
+  - id: team-a-application
+    namespaces:
+      - team-a
+    service_accounts:
+      - application
+    resources:
+      - backend: vault
+        path_prefixes:
+          - teams/team-a/
+sync_rules: []

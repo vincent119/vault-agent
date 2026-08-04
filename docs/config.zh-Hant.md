@@ -84,3 +84,16 @@ Vault KV v2 設定與認證（二擇一）：
 
 - `tls.cert_file`
 - `tls.key_file`
+
+### Webhook 認證與 workload 授權
+
+- `webhook.port`：Webhook listener，預設 `8443`
+- `webhook.auth_mode`：`mtls`、`bearer` 或 `disabled`；production 不允許 `disabled`
+- `webhook.client_ca_file`、`webhook.allowed_principals`：mTLS client 驗證設定
+- `webhook.bearer_token_file`：bearer token 檔案，不接受 token literal
+- `operations.port`：health、readiness、metrics listener，預設 `8081`
+- `authorization.enabled`：是否強制 workload policy，預設 `true`
+- `authorization.policy_file`：單一 policy YAML
+- `authorization.policy_dir`：多檔 policy 目錄，與 `policy_file` 二擇一
+
+停用 authorization 只會略過 namespace、ServiceAccount 與 path policy；caller authentication、AdmissionReview validation 與 RBAC 不會停用。範例見 `configs/policy.sample.yaml` 與 `configs/policies/`。
