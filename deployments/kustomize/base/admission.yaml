@@ -20,6 +20,10 @@ webhooks:
             - cert-manager
     objectSelector:
       matchExpressions:
+        - key: inject-vault-agent
+          operator: In
+          values:
+            - "true"
         - key: app
           operator: NotIn
           values:
@@ -39,4 +43,4 @@ webhooks:
     admissionReviewVersions: ["v1"]
     sideEffects: None
     timeoutSeconds: 5
-    failurePolicy: Ignore
+    failurePolicy: Fail

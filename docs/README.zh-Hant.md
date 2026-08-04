@@ -60,7 +60,7 @@ Vault-Agent 是一個 Kubernetes 同步控制器，提供：
 
 ## 3. Pod 注入（Annotation / Label）
 
-Webhook 只會處理符合 `objectSelector` 的 Pod（見 `deployments/kustomize/base/webhook.yaml`），並且 **仍需 annotation 明確 opt-in**。
+Webhook 只會處理符合 `objectSelector` 的 Pod（見 `deployments/kustomize/base/admission.yaml`），並且 **仍需 annotation 明確 opt-in**。
 
 ### 3.1 Label（Webhook 過濾）
 
@@ -158,7 +158,9 @@ kubectl apply -k deployments/kustomize/base
 
 重點：
 
-- Webhook `failurePolicy: Ignore`（避免 webhook 失效卡住 Pod 部署）
+- Webhook 最終使用 `failurePolicy: Fail`，只對 `inject-vault-agent=true` 的 opt-in Pod fail closed
+- Deployment 使用 2 replicas、RollingUpdate 0/1、PDB 1 與 best-effort topology分散
+- 首次遷移與緊急rollback使用`overlays/prod-fail-open`，穩定後必須套用正式prod overlay
 - `objectSelector` label 過濾 `inject-vault-agent=true`
 - Deployment 預設以 non-root（UID/GID 10000）執行
 

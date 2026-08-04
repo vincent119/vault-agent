@@ -19,7 +19,7 @@ images:
     newTag: "main"
 
 replicas:
-  - count: 1
+  - count: 2
     name: vault-agent
 
 secretGenerator:

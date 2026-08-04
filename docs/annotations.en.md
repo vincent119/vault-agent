@@ -33,7 +33,7 @@ The mutating webhook also uses `MutatingWebhookConfiguration.objectSelector` and
 
 - `inject-vault-agent: "true"`
 
-Definition: `deployments/kustomize/base/webhook.yaml`.
+Definition: `deployments/kustomize/base/admission.yaml`.
 
 > **Important**: This label must be placed under **`spec.template.metadata.labels`** (the Pod template), not the top-level `metadata.labels` of the Deployment. Placing it in the wrong location will not cause an error, but the webhook's `objectSelector` matches labels on the Pod object itself — Deployment labels are not inherited by Pods.
 

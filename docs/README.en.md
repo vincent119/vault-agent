@@ -58,7 +58,7 @@ Vault-Agent is a Kubernetes controller that provides:
 
 ## 3. Pod Injection (Labels / Annotations)
 
-The webhook only processes Pods matched by `objectSelector` (see `deployments/kustomize/base/webhook.yaml`), and it also requires explicit opt-in via annotations.
+The webhook only processes Pods matched by `objectSelector` (see `deployments/kustomize/base/admission.yaml`), and it also requires explicit opt-in via annotations.
 
 ### 3.1 Label (Webhook filter)
 
@@ -151,7 +151,9 @@ kubectl apply -k deployments/kustomize/base
 
 Notes:
 
-- webhook `failurePolicy: Ignore` to avoid blocking Pod creation
+- final webhook state uses `failurePolicy: Fail` only for Pods labeled `inject-vault-agent=true`
+- the Deployment uses two replicas, RollingUpdate 0/1, PDB 1, and best-effort topology distribution
+- initial migration and emergency rollback use `overlays/prod-fail-open`; return to the prod overlay after recovery
 - `objectSelector` filters Pods by `inject-vault-agent=true`
 - runs as non-root by default (UID/GID 10000)
 
