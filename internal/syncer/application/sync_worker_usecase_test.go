@@ -5,12 +5,16 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"vault-agent/internal/infra/metrics"
 	"vault-agent/internal/syncer/domain"
 )
 
@@ -19,6 +23,15 @@ type syncMockFetcher struct {
 	data  map[string]string
 	err   error
 	calls int
+}
+
+func counterValue(t *testing.T, counter prometheus.Counter) float64 {
+	t.Helper()
+	metric := &dto.Metric{}
+	if err := counter.Write(metric); err != nil {
+		t.Fatalf("write counter metric: %v", err)
+	}
+	return metric.GetCounter().GetValue()
 }
 
 func (s *syncMockFetcher) FetchSecret(_ context.Context, _ string, _ []string) (map[string]string, error) {
@@ -128,6 +141,46 @@ type mockK8sRepo struct {
 	listErr   error
 	updated   []*corev1.Secret
 	updateErr error
+}
+
+type blockingListRepo struct {
+	started chan struct{}
+	result  chan error
+}
+
+func (r *blockingListRepo) ListSecretsByLabel(ctx context.Context, _, _ string) ([]corev1.Secret, error) {
+	close(r.started)
+	<-ctx.Done()
+	r.result <- ctx.Err()
+	return nil, ctx.Err()
+}
+
+func (*blockingListRepo) UpdateSecret(context.Context, *corev1.Secret) error {
+	return nil
+}
+
+type blockingSyncFetcher struct {
+	mu      sync.Mutex
+	calls   int
+	started chan struct{}
+	result  chan error
+	once    sync.Once
+}
+
+func (f *blockingSyncFetcher) FetchSecret(ctx context.Context, _ string, _ []string) (map[string]string, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	f.once.Do(func() { close(f.started) })
+	<-ctx.Done()
+	f.result <- ctx.Err()
+	return nil, ctx.Err()
+}
+
+func (f *blockingSyncFetcher) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
 }
 
 func (m *mockK8sRepo) ListSecretsByLabel(_ context.Context, _, _ string) ([]corev1.Secret, error) {
@@ -429,5 +482,150 @@ func TestRun_StopsOnContextCancellation(t *testing.T) {
 		// 正常退出
 	case <-time.After(2 * time.Second):
 		t.Error("Run() did not stop within 2s after context cancellation")
+	}
+}
+
+func TestRun_CancelsInFlightListAndWaitsForExit(t *testing.T) {
+	repo := &blockingListRepo{started: make(chan struct{}), result: make(chan error, 1)}
+	w := NewSyncWorkerUseCase(nil, repo, "", 50*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Run(ctx)
+	}()
+
+	select {
+	case <-repo.started:
+	case <-time.After(time.Second):
+		t.Fatal("ListSecretsByLabel did not start")
+	}
+	cancel()
+
+	select {
+	case err := <-repo.result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ListSecretsByLabel context error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ListSecretsByLabel did not receive cancellation")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Run did not exit after in-flight list cancellation")
+	}
+}
+
+func TestRun_CancelsInFlightFetchAndWaitsForExit(t *testing.T) {
+	const backend = "shutdown-cancellation-test"
+	fetcher := &blockingSyncFetcher{started: make(chan struct{}), result: make(chan error, 1)}
+	repo := &mockK8sRepo{secrets: []corev1.Secret{{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+		domain.AnnotationPath:    "myapp/config",
+		domain.AnnotationBackend: backend,
+	}}}}}
+	errorCounter := metrics.SyncErrorsTotal.WithLabelValues(backend)
+	errorsBefore := counterValue(t, errorCounter)
+	w := NewSyncWorkerUseCase(map[string]domain.SecretFetcher{backend: fetcher}, repo, "", 50*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Run(ctx)
+	}()
+
+	select {
+	case <-fetcher.started:
+	case <-time.After(time.Second):
+		t.Fatal("FetchSecret did not start")
+	}
+	cancel()
+
+	select {
+	case err := <-fetcher.result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("FetchSecret context error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("FetchSecret did not receive cancellation")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Run did not exit after in-flight fetch cancellation")
+	}
+	if errorsAfter := counterValue(t, errorCounter); errorsAfter != errorsBefore {
+		t.Fatalf("sync errors after shutdown cancellation = %v, want %v", errorsAfter, errorsBefore)
+	}
+}
+
+func TestSyncOnce_CancellationStopsRemainingSecrets(t *testing.T) {
+	fetcher := &blockingSyncFetcher{started: make(chan struct{}), result: make(chan error, 2)}
+	repo := &mockK8sRepo{secrets: []corev1.Secret{
+		{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{domain.AnnotationPath: "first"}}},
+		{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{domain.AnnotationPath: "second"}}},
+	}}
+	w := newSyncWorker(repo, map[string]domain.SecretFetcher{"vault": fetcher})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.syncOnce(ctx)
+	}()
+
+	select {
+	case <-fetcher.started:
+	case <-time.After(time.Second):
+		t.Fatal("first FetchSecret did not start")
+	}
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("syncOnce did not exit after cancellation")
+	}
+	if got := fetcher.callCount(); got != 1 {
+		t.Fatalf("FetchSecret calls after cancellation = %d, want 1", got)
+	}
+	if len(repo.updated) != 0 {
+		t.Fatalf("UpdateSecret calls after cancellation = %d, want 0", len(repo.updated))
+	}
+}
+
+func TestRun_SyncRoundStillHasIntervalDeadline(t *testing.T) {
+	fetcher := &blockingSyncFetcher{started: make(chan struct{}), result: make(chan error, 1)}
+	repo := &mockK8sRepo{secrets: []corev1.Secret{{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+		domain.AnnotationPath: "myapp/config",
+	}}}}}
+	w := NewSyncWorkerUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, repo, "", 30*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Run(ctx)
+	}()
+
+	select {
+	case <-fetcher.started:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("FetchSecret did not start")
+	}
+	select {
+	case err := <-fetcher.result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			cancel()
+			t.Fatalf("FetchSecret context error = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("FetchSecret did not receive interval deadline")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Run did not exit after cancellation")
 	}
 }

@@ -3,6 +3,7 @@ package application
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -53,8 +54,8 @@ func NewSyncWorkerUseCase(
 }
 
 // Run 啟動定時輪詢。監聽 ctx.Done() 以支援優雅關機。
-// 每輪 syncOnce 使用獨立 context（帶 syncInterval timeout），
-// 確保關機信號不會中斷正在進行的同步操作。
+// 每輪 syncOnce 同時繼承父層取消與 syncInterval deadline，
+// 避免關機後仍持續存取外部機密或處理剩餘 Secret。
 func (uc *SyncWorkerUseCase) Run(ctx context.Context) {
 	ctx = zlogger.WithComponent(ctx, "sync_worker")
 	ticker := time.NewTicker(uc.syncInterval)
@@ -68,9 +69,8 @@ func (uc *SyncWorkerUseCase) Run(ctx context.Context) {
 			zlogger.InfoContext(ctx, "sync worker stopped")
 			return
 		case <-ticker.C:
-			// 使用獨立 context，讓當輪同步能完成而不被關機信號打斷
 			func() {
-				syncCtx, cancel := context.WithTimeout(context.Background(), uc.syncInterval)
+				syncCtx, cancel := context.WithTimeout(ctx, uc.syncInterval)
 				defer cancel()
 				syncCtx = zlogger.WithComponent(syncCtx, "sync_worker")
 				syncCtx = zlogger.WithOperation(syncCtx, "sync_once")
@@ -85,19 +85,31 @@ func (uc *SyncWorkerUseCase) syncOnce(ctx context.Context) {
 	zlogger.DebugContext(ctx, "starting secret scan", zlogger.String("namespace", uc.namespace))
 	secrets, err := uc.k8s.ListSecretsByLabel(ctx, uc.namespace, uc.labelSelector)
 	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
 		zlogger.ErrorContext(ctx, "list secrets failed", zlogger.Err(err))
 		return
 	}
 
 	zlogger.DebugContext(ctx, "scan completed", zlogger.Int("secrets_count", len(secrets)))
 	for i := range secrets {
+		if ctx.Err() != nil {
+			return
+		}
 		s := &secrets[i]
 		if err := uc.syncSecret(ctx, s); err != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return
+			}
 			zlogger.ErrorContext(ctx, "sync secret failed",
 				zlogger.String("namespace", s.Namespace),
 				zlogger.String("name", s.Name),
 				zlogger.Err(err),
 			)
+			if ctx.Err() != nil {
+				return
+			}
 		}
 	}
 }
@@ -136,7 +148,9 @@ func (uc *SyncWorkerUseCase) syncSecret(ctx context.Context, secret *corev1.Secr
 	data, fetchErr := fetcher.FetchSecret(ctx, ref.Path, ref.Keys)
 	timer.ObserveDuration()
 	if fetchErr != nil {
-		metrics.SyncErrorsTotal.WithLabelValues(ref.Backend).Inc()
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			metrics.SyncErrorsTotal.WithLabelValues(ref.Backend).Inc()
+		}
 		return fetchErr
 	}
 
