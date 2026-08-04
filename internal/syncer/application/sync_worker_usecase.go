@@ -5,12 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/vincent119/zlogger"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/prometheus/client_golang/prometheus"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/wait"
+	k8sretry "k8s.io/client-go/util/retry"
 
 	"vault-agent/internal/infra/metrics"
 	"vault-agent/internal/syncer/domain"
@@ -19,6 +23,7 @@ import (
 // K8sSecretRepo 定義 Sync Worker 需要的 K8s 操作介面（Interface Segregation）。
 type K8sSecretRepo interface {
 	ListSecretsByLabel(ctx context.Context, namespace, labelSelector string) ([]corev1.Secret, error)
+	GetSecret(ctx context.Context, namespace, name string) (*corev1.Secret, error)
 	UpdateSecret(ctx context.Context, secret *corev1.Secret) error
 }
 
@@ -30,6 +35,7 @@ type SyncWorkerUseCase struct {
 	syncInterval  time.Duration
 	labelSelector string
 	authorization AuthorizationOptions
+	updateBackoff wait.Backoff
 }
 
 // NewSyncWorkerUseCase 建立 SyncWorkerUseCase。
@@ -46,6 +52,7 @@ func NewSyncWorkerUseCase(
 		namespace:     namespace,
 		syncInterval:  syncInterval,
 		labelSelector: domain.AnnotationInject + "=true",
+		updateBackoff: k8sretry.DefaultBackoff,
 	}
 	if len(options) > 0 {
 		uc.authorization = options[0]
@@ -161,13 +168,70 @@ func (uc *SyncWorkerUseCase) syncSecret(ctx context.Context, secret *corev1.Secr
 		zlogger.DebugContext(ctx, "secret data unchanged, skipping update", zlogger.String("namespace", secret.Namespace), zlogger.String("name", secret.Name))
 		return nil
 	}
-	secret.Data = desiredData
-
 	zlogger.InfoContext(ctx, "updating secret",
 		zlogger.String("namespace", secret.Namespace),
 		zlogger.String("name", secret.Name),
 	)
-	return uc.k8s.UpdateSecret(ctx, secret)
+	return uc.updateSecretWithRetry(ctx, secret, *ref, desiredData)
+}
+
+func (uc *SyncWorkerUseCase) updateSecretWithRetry(
+	ctx context.Context,
+	listed *corev1.Secret,
+	ref domain.SecretRef,
+	desiredData map[string][]byte,
+) error {
+	attempt := 0
+	var lastConflict error
+	err := wait.ExponentialBackoffWithContext(ctx, uc.updateBackoff, func(ctx context.Context) (bool, error) {
+		candidate := listed.DeepCopy()
+		if attempt > 0 {
+			latest, err := uc.k8s.GetSecret(ctx, listed.Namespace, listed.Name)
+			if err != nil {
+				return false, err
+			}
+			if latest == nil {
+				return false, fmt.Errorf("get secret returned nil during update retry: %s/%s", listed.Namespace, listed.Name)
+			}
+			if latest.Labels[domain.AnnotationInject] != "true" {
+				return false, fmt.Errorf("secret is no longer opted in for synchronization: %s/%s", listed.Namespace, listed.Name)
+			}
+			latestRef, err := domain.ParseSecretRef(latest.Annotations)
+			if err != nil {
+				return false, fmt.Errorf("parse secret reference during update retry for %s/%s: %w", listed.Namespace, listed.Name, err)
+			}
+			if latestRef == nil || !secretRefsEqual(ref, *latestRef) {
+				return false, fmt.Errorf("secret reference changed during update retry: %s/%s", listed.Namespace, listed.Name)
+			}
+			if secretDataEqual(latest.Data, desiredData) {
+				return true, nil
+			}
+			candidate = latest.DeepCopy()
+		}
+
+		candidate.Data = cloneSecretData(desiredData)
+		attempt++
+		if err := uc.k8s.UpdateSecret(ctx, candidate); err != nil {
+			if !apierrors.IsConflict(err) {
+				return false, err
+			}
+			lastConflict = err
+			zlogger.DebugContext(ctx, "secret update conflict",
+				zlogger.String("namespace", listed.Namespace),
+				zlogger.String("name", listed.Name),
+				zlogger.Int("attempt", attempt),
+			)
+			return false, nil
+		}
+		return true, nil
+	})
+	if wait.Interrupted(err) &&
+		!errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) &&
+		lastConflict != nil {
+		return fmt.Errorf("secret update conflict retries exhausted: %w", lastConflict)
+	}
+	return err
 }
 
 func buildSecretData(data map[string]string) map[string][]byte {
@@ -176,6 +240,18 @@ func buildSecretData(data map[string]string) map[string][]byte {
 		desired[key] = []byte(value)
 	}
 	return desired
+}
+
+func cloneSecretData(data map[string][]byte) map[string][]byte {
+	cloned := make(map[string][]byte, len(data))
+	for key, value := range data {
+		cloned[key] = bytes.Clone(value)
+	}
+	return cloned
+}
+
+func secretRefsEqual(left, right domain.SecretRef) bool {
+	return left.Backend == right.Backend && left.Path == right.Path && slices.Equal(left.Keys, right.Keys)
 }
 
 func secretDataEqual(current, desired map[string][]byte) bool {
