@@ -96,4 +96,6 @@ Vault KV v2 設定與認證（二擇一）：
 - `authorization.policy_file`：單一 policy YAML
 - `authorization.policy_dir`：多檔 policy 目錄，與 `policy_file` 二擇一
 
+Kubernetes deployment 預設將 policy ConfigMap 唯讀掛載至 `/app/policy`，並以 `AUTHORIZATION_POLICY_DIR=/app/policy` 啟用多檔載入。ConfigMap 中每個 `.yaml` 或 `.yml` key 會成為目錄內的獨立 policy 檔案。
+
 停用 authorization 只會略過 namespace、ServiceAccount 與 path policy；caller authentication、AdmissionReview validation 與 RBAC 不會停用。範例見 `configs/policy.sample.yaml` 與 `configs/policies/`。

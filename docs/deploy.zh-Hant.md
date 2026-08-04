@@ -49,7 +49,7 @@ kubectl apply --dry-run=server -k deployments/kustomize/overlays/prod
 
 1. 確認 control plane 可為 Admission Webhook 配置 client certificate 或 bearer token。
 2. 將 client CA 或 bearer token 以 Kubernetes Secret 掛載，禁止提交 credential literal。
-3. 選擇 `authorization.policy_file` 或 `authorization.policy_dir`，不得同時設定。
+3. Kubernetes deployment 預設使用 `AUTHORIZATION_POLICY_DIR=/app/policy` 載入 ConfigMap 內的多個 policy YAML；若改用 `authorization.policy_file`，不得同時設定 `policy_dir`。
 4. 為每個受管 namespace 建立 RoleBinding，只授予 vault-agent 對 Secret 的 `list`、`update`。
 5. 驗證 `/mutate` 使用 `443 -> 8443`，probe 與 metrics 使用 operations port `8081`。
 6. 完成合法與拒絕案例後才啟用 Webhook；平台無法提供 caller credential 時維持 disabled，不得退回匿名模式。

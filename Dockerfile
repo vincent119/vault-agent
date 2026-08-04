@@ -2,7 +2,9 @@
 
 FROM alpine:3.22 AS prep
 RUN addgroup -S -g 10000 vault-agent && \
-    adduser  -S -u 10000 -G vault-agent -s /sbin/nologin vault-agent
+    adduser  -S -u 10000 -G vault-agent -s /sbin/nologin vault-agent && \
+    mkdir -p /app/policy && \
+    chown -R vault-agent:vault-agent /app
 
 FROM --platform=$BUILDPLATFORM cgr.dev/chainguard/go:latest-dev@sha256:fe9cf0af05cab0bc2b640f9f636713c7aabd64542e970a21db785fb1df31af98 AS builder
 
@@ -24,11 +26,14 @@ FROM cgr.dev/chainguard/static:latest@sha256:2fdfacc8d61164aa9e20909dceec7cc28b9
 
 COPY --from=prep /etc/passwd /etc/passwd
 COPY --from=prep /etc/group  /etc/group
+COPY --from=prep --chown=10000:10000 /app /app
 
 
 ENV TZ=Asia/Taipei
 
 COPY --from=builder /vault-agent /vault-agent
+
+WORKDIR /app
 
 USER vault-agent:vault-agent
 
