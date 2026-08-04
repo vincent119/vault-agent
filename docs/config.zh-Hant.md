@@ -95,8 +95,19 @@ Vault KV v2 設定與認證（二擇一）：
 - `authorization.enabled`：是否強制 workload policy，預設 `true`
 - `authorization.policy_file`：單一 policy YAML
 - `authorization.policy_dir`：多檔 policy 目錄，與 `policy_file` 二擇一
+- `authorization.reload_interval_seconds`：policy 重載輪詢秒數，預設 `30`；設為 `0` 時停用 hot reload，僅在啟動時載入；負數會使設定驗證失敗
 
-Kubernetes deployment 預設將 policy ConfigMap 唯讀掛載至 `/app/policy`，並以 `AUTHORIZATION_POLICY_DIR=/app/policy` 啟用多檔載入。ConfigMap 中每個 `.yaml` 或 `.yml` key 會成為目錄內的獨立 policy 檔案。
+Kubernetes deployment 預設將 policy ConfigMap 唯讀掛載至 `/app/policy`，並以 `AUTHORIZATION_POLICY_DIR=/app/policy` 啟用多檔載入。ConfigMap 中每個 `.yaml` 或 `.yml` key 會成為目錄內的獨立 policy 檔案。掛載使用目錄而非 `subPath`，讓 kubelet 能更新 projected volume。
+
+啟用 hot reload 時，每個 Pod 會獨立輪詢並完整驗證候選內容，確認來源 generation 在讀取期間沒有改變後才原子切換。Webhook 與 sync worker 共用同一份程序內 generation；多 Pod 之間仍可能因 Kubernetes ConfigMap propagation 與輪詢時間不同而短暫使用不同 generation，總生效時間不等同於 `reload_interval_seconds`。
+
+重載內容無效、來源正在切換、目錄沒有 YAML 或讀取失敗時，Pod 會保留 last-known-good policy，readiness 不會因此失敗。這可避免格式錯誤造成服務中斷，但也表示無效的撤銷更新不會生效，因此部署前必須先執行 policy validation，並監控：
+
+- `vault_agent_policy_generation`：該 Pod 的程序內 generation，不能作為跨 Pod policy identity
+- `vault_agent_policy_reload_total{result="success|unchanged|failure"}`：固定結果分類的重載次數
+- `vault_agent_policy_last_reload_success_unixtime`：最近成功發布 policy 的時間
+
+若要撤銷全部權限，必須部署保留 `version: v1` 且 `webhook_rules`、`sync_rules` 都是空集合的有效 YAML。刪除全部 policy 檔案形成空目錄屬於重載失敗，會繼續使用 last-known-good policy。
 
 部署前可使用同一個 binary 驗證單檔或整個目錄，不會載入 application config 或初始化外部 client：
 

@@ -55,3 +55,4 @@ authorization:
   enabled: true
   policy_file: "" # 與 policy_dir 二擇一
   policy_dir: /app/policy
+  reload_interval_seconds: 30 # 預設每 30 秒重載；設為 0 時只在啟動時載入

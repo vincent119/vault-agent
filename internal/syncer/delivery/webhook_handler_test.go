@@ -40,7 +40,7 @@ func (allowAuthenticator) Authenticate(*http.Request) (delivery.CallerIdentity, 
 type denyAuthenticator struct{}
 
 func (denyAuthenticator) Authenticate(*http.Request) (delivery.CallerIdentity, error) {
-	return delivery.CallerIdentity{}, errors.New("拒絕")
+	return delivery.CallerIdentity{}, errors.New("denied")
 }
 
 // makeReviewBody 建立含有指定 UID 的 AdmissionReview JSON。
@@ -96,7 +96,7 @@ func TestWebhookHandler_UnauthenticatedRequestDoesNotFetch(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/mutate", bytes.NewBuffer(makeReviewBody("uid-auth")))
 	h.ServeHTTP(w, r)
 	if w.Code != http.StatusUnauthorized || m.calls != 0 {
-		t.Fatalf("status=%d calls=%d，預期未認證且不呼叫 mutator", w.Code, m.calls)
+		t.Fatalf("status=%d calls=%d, want unauthenticated request without mutator call", w.Code, m.calls)
 	}
 }
 
@@ -107,7 +107,7 @@ func TestWebhookHandler_InvalidAdmissionReviewDoesNotFetch(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/mutate", bytes.NewBufferString(`{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview"}`))
 	h.ServeHTTP(w, r)
 	if w.Code != http.StatusBadRequest || m.calls != 0 {
-		t.Fatalf("status=%d calls=%d，預期契約錯誤且不呼叫 mutator", w.Code, m.calls)
+		t.Fatalf("status=%d calls=%d, want contract error without mutator call", w.Code, m.calls)
 	}
 }
 
@@ -123,11 +123,11 @@ func TestBearerAuthenticator(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/mutate", nil)
 	r.Header.Set("Authorization", "Bearer secret-token")
 	if _, err := auth.Authenticate(r); err != nil {
-		t.Fatalf("合法 token 驗證失敗：%v", err)
+		t.Fatalf("valid token authentication failed: %v", err)
 	}
 	r.Header.Set("Authorization", "Bearer wrong-token")
 	if _, err := auth.Authenticate(r); err == nil {
-		t.Fatal("錯誤 token 不得通過")
+		t.Fatal("invalid token must not authenticate")
 	}
 }
 

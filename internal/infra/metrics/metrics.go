@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -44,6 +45,24 @@ var (
 		Name: "vault_agent_authorization_enforcement_enabled",
 		Help: "Whether workload authorization policy enforcement is enabled",
 	})
+
+	// PolicyGeneration 表示目前程序內成功發布的 policy generation。
+	PolicyGeneration = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "vault_agent_policy_generation",
+		Help: "Current process-local workload policy generation",
+	})
+
+	// PolicyReloadTotal 依固定結果分類 policy reload 次數。
+	PolicyReloadTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "vault_agent_policy_reload_total",
+		Help: "Total number of workload policy reload attempts",
+	}, []string{"result"})
+
+	// PolicyLastReloadSuccessUnixTime 表示最近成功發布 policy 的 Unix timestamp。
+	PolicyLastReloadSuccessUnixTime = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "vault_agent_policy_last_reload_success_unixtime",
+		Help: "Unix timestamp of the last successfully published workload policy",
+	})
 )
 
 // InitMetrics 預先初始化所有已知 label 組合，確保指標在首次請求前即出現於 /metrics。
@@ -55,6 +74,16 @@ func InitMetrics() {
 	// 預先建立 SyncErrorsTotal 的 label 組合
 	SyncErrorsTotal.WithLabelValues("vault").Add(0)
 	SyncErrorsTotal.WithLabelValues("aws").Add(0)
+
+	for _, result := range []string{"success", "unchanged", "failure"} {
+		PolicyReloadTotal.WithLabelValues(result).Add(0)
+	}
+}
+
+// RecordInitialPolicyGeneration 記錄 startup 完成的第一個有效 policy generation。
+func RecordInitialPolicyGeneration() {
+	PolicyGeneration.Set(1)
+	PolicyLastReloadSuccessUnixTime.Set(float64(time.Now().Unix()))
 }
 
 // WrapWithBasicAuth 若 basicAuth 非空（格式為 "user:password"），則用 Basic Auth 保護 next；空字串則直接回傳 next。

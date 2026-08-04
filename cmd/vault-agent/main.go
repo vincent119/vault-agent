@@ -32,6 +32,10 @@ type syncWorkerRunner interface {
 	Run(context.Context)
 }
 
+type backgroundRunner interface {
+	Run(context.Context)
+}
+
 type readinessState struct {
 	ready atomic.Bool
 }
@@ -104,11 +108,15 @@ func waitForTermination(ctx context.Context, serverErrors <-chan error, readines
 }
 
 func startSyncWorker(parent context.Context, worker syncWorkerRunner) (context.CancelFunc, <-chan struct{}) {
+	return startBackgroundRunner(parent, worker)
+}
+
+func startBackgroundRunner(parent context.Context, runner backgroundRunner) (context.CancelFunc, <-chan struct{}) {
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		worker.Run(ctx)
+		runner.Run(ctx)
 	}()
 	return cancel, done
 }
@@ -123,6 +131,40 @@ func waitForSyncWorker(ctx context.Context, done <-chan struct{}) error {
 	case <-ctx.Done():
 		return fmt.Errorf("wait for sync worker: %w", ctx.Err())
 	}
+}
+
+func waitForBackgroundRunner(ctx context.Context, name string, done <-chan struct{}) error {
+	if done == nil {
+		return fmt.Errorf("%s done channel is nil", name)
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("wait for %s: %w", name, ctx.Err())
+	}
+}
+
+func buildAuthorization(config configs.AuthorizationConfig) (application.AuthorizationOptions, *application.PolicyReloader, error) {
+	if !config.Enabled {
+		return application.AuthorizationOptions{}, nil, nil
+	}
+	snapshot, err := domain.LoadPolicySnapshot(config.PolicyFile, config.PolicyDir)
+	if err != nil {
+		return application.AuthorizationOptions{}, nil, err
+	}
+	authorizer := domain.NewReloadablePolicyAuthorizer(snapshot)
+	options := application.AuthorizationOptions{Enabled: true, Authorizer: authorizer}
+	if config.ReloadIntervalSeconds == 0 {
+		return options, nil, nil
+	}
+	reloader := application.NewPolicyReloader(
+		config.PolicyFile,
+		config.PolicyDir,
+		time.Duration(config.ReloadIntervalSeconds)*time.Second,
+		authorizer,
+	)
+	return options, reloader, nil
 }
 
 func main() {
@@ -224,19 +266,20 @@ func runServer() {
 	fetchers["aws"] = awsClient
 
 	// 6. Application 層
-	var authorizer domain.SecretAuthorizer
+	metrics.InitMetrics()
+	authzOptions, policyReloader, err := buildAuthorization(cfg.Authorization)
+	if err != nil {
+		log.Fatal("failed to load workload policy", zap.Error(err))
+	}
 	if cfg.Authorization.Enabled {
-		policy, err := domain.LoadPolicy(cfg.Authorization.PolicyFile, cfg.Authorization.PolicyDir)
-		if err != nil {
-			log.Fatal("failed to load workload policy", zap.Error(err))
-		}
-		authorizer = domain.NewPolicyAuthorizer(policy)
 		metrics.AuthorizationEnforcementEnabled.Set(1)
+		metrics.RecordInitialPolicyGeneration()
 	} else {
 		log.Warn("workload authorization is disabled; external backend policy is the only path authorization boundary")
 		metrics.AuthorizationEnforcementEnabled.Set(0)
+		metrics.PolicyGeneration.Set(0)
+		metrics.PolicyLastReloadSuccessUnixTime.Set(0)
 	}
-	authzOptions := application.AuthorizationOptions{Enabled: cfg.Authorization.Enabled, Authorizer: authorizer}
 	mutateUC := application.NewMutateUseCase(fetchers, authzOptions)
 	var syncWorker *application.SyncWorkerUseCase
 	if k8sRepo != nil {
@@ -253,7 +296,6 @@ func runServer() {
 	}
 
 	// 7. 分離 Webhook 與維運路由
-	metrics.InitMetrics()
 	readiness := newReadinessState()
 	authenticator, webhookTLS, err := buildWebhookSecurity(cfg)
 	if err != nil {
@@ -289,11 +331,17 @@ func runServer() {
 	// 8. 組裝 graceful 主任務：啟動 Sync Worker（若有）+ HTTP Server，等候訊號
 	tlsCfg := cfg.TLS
 	var syncWorkerDone <-chan struct{}
+	var policyReloaderDone <-chan struct{}
 	task := func(ctx context.Context) error {
 		if syncWorker != nil {
 			cancelWorker, done := startSyncWorker(ctx, syncWorker)
 			defer cancelWorker()
 			syncWorkerDone = done
+		}
+		if policyReloader != nil {
+			cancelReloader, done := startBackgroundRunner(ctx, policyReloader)
+			defer cancelReloader()
+			policyReloaderDone = done
 		}
 
 		preparedTLS, err := prepareWebhookTLS(webhookServer.TLSConfig, tlsCfg.CertFile, tlsCfg.KeyFile)
@@ -326,7 +374,7 @@ func runServer() {
 	opts := []graceful.Option{
 		graceful.WithTimeout(30 * time.Second),
 	}
-	// graceful 以 LIFO 執行 cleaners；依此註冊才能先停止 HTTP、再等待 Worker、最後關閉 tracer。
+	// graceful 以 LIFO 執行 cleaners；依此註冊才能先停止 HTTP、再等待背景任務、最後關閉 tracer。
 	if shutdownTracer != nil {
 		opts = append(opts, graceful.WithCleanup(func(ctx context.Context) error {
 			log.Info("shutting down tracer...")
@@ -337,6 +385,12 @@ func runServer() {
 		opts = append(opts, graceful.WithCleanup(func(ctx context.Context) error {
 			log.Info("waiting for sync worker to stop")
 			return waitForSyncWorker(ctx, syncWorkerDone)
+		}))
+	}
+	if policyReloader != nil {
+		opts = append(opts, graceful.WithCleanup(func(ctx context.Context) error {
+			log.Info("waiting for policy reloader to stop")
+			return waitForBackgroundRunner(ctx, "policy reloader", policyReloaderDone)
 		}))
 	}
 	opts = append(opts, graceful.WithCleanup(func(ctx context.Context) error {

@@ -1,6 +1,9 @@
 package domain
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"unicode"
 
 	"gopkg.in/yaml.v3"
@@ -61,38 +65,146 @@ type SecretAuthorizer interface {
 // PolicyAuthorizer 使用啟動時驗證完成的 Policy 執行授權。
 type PolicyAuthorizer struct{ policy *Policy }
 
+// PolicySnapshot 保存經完整驗證的 immutable policy 與內部內容識別。
+type PolicySnapshot struct {
+	policy      *Policy
+	fingerprint [sha256.Size]byte
+}
+
+// SameContent 判斷兩個 snapshot 的來源內容是否相同。
+func (s *PolicySnapshot) SameContent(other *PolicySnapshot) bool {
+	return s != nil && other != nil && s.fingerprint == other.fingerprint
+}
+
+type policyGeneration struct {
+	policy      *Policy
+	fingerprint [sha256.Size]byte
+	number      uint64
+}
+
+// ReloadablePolicyAuthorizer 以 atomic generation 提供並行安全的 policy 切換。
+type ReloadablePolicyAuthorizer struct {
+	current atomic.Pointer[policyGeneration]
+}
+
+// NewReloadablePolicyAuthorizer 以初始有效 snapshot 建立 generation 1。
+func NewReloadablePolicyAuthorizer(snapshot *PolicySnapshot) *ReloadablePolicyAuthorizer {
+	authorizer := &ReloadablePolicyAuthorizer{}
+	if snapshot != nil && snapshot.policy != nil {
+		authorizer.current.Store(&policyGeneration{
+			policy:      snapshot.policy,
+			fingerprint: snapshot.fingerprint,
+			number:      1,
+		})
+	}
+	return authorizer
+}
+
+// Publish 在內容改變時原子發布下一個 generation。
+func (a *ReloadablePolicyAuthorizer) Publish(snapshot *PolicySnapshot) (uint64, bool) {
+	if a == nil || snapshot == nil || snapshot.policy == nil {
+		return 0, false
+	}
+	for {
+		current := a.current.Load()
+		if current != nil && current.fingerprint == snapshot.fingerprint {
+			return current.number, false
+		}
+		number := uint64(1)
+		if current != nil {
+			number = current.number + 1
+		}
+		next := &policyGeneration{policy: snapshot.policy, fingerprint: snapshot.fingerprint, number: number}
+		if a.current.CompareAndSwap(current, next) {
+			return number, true
+		}
+	}
+}
+
+// Generation 回傳目前程序內 policy generation。
+func (a *ReloadablePolicyAuthorizer) Generation() uint64 {
+	if a == nil {
+		return 0
+	}
+	current := a.current.Load()
+	if current == nil {
+		return 0
+	}
+	return current.number
+}
+
 // NewPolicyAuthorizer 建立 policy authorizer。
 func NewPolicyAuthorizer(policy *Policy) *PolicyAuthorizer { return &PolicyAuthorizer{policy: policy} }
 
 // LoadPolicy 從互斥的單檔或目錄來源載入並完整驗證 policy。
 func LoadPolicy(policyFile, policyDir string) (*Policy, error) {
-	if policyFile != "" && policyDir != "" {
-		return nil, fmt.Errorf("policy_file and policy_dir are mutually exclusive")
+	snapshot, err := LoadPolicySnapshot(policyFile, policyDir)
+	if err != nil {
+		return nil, err
 	}
-	if policyFile == "" && policyDir == "" {
-		return nil, fmt.Errorf("policy source is not configured")
-	}
-	if policyFile != "" {
-		p, err := decodePolicyFile(policyFile)
-		if err != nil {
-			return nil, fmt.Errorf("load %s: %w", filepath.Base(policyFile), err)
-		}
-		if err := p.Validate(); err != nil {
-			return nil, err
-		}
-		return p, nil
-	}
-	return loadPolicyDir(policyDir)
+	return snapshot.policy, nil
 }
 
-func loadPolicyDir(dir string) (*Policy, error) {
+// ErrPolicySourceChanged 表示載入驗證期間 policy source 已切換世代。
+var ErrPolicySourceChanged = errors.New("policy source changed during load")
+
+type policySourceFile struct {
+	name string
+	data []byte
+}
+
+type policySourceReader func(string, string) ([]policySourceFile, [sha256.Size]byte, error)
+
+// LoadPolicySnapshot 從穩定來源建立經完整驗證的 policy snapshot。
+func LoadPolicySnapshot(policyFile, policyDir string) (*PolicySnapshot, error) {
+	return loadPolicySnapshot(policyFile, policyDir, readPolicySource)
+}
+
+func loadPolicySnapshot(policyFile, policyDir string, readSource policySourceReader) (*PolicySnapshot, error) {
+	files, fingerprint, err := readSource(policyFile, policyDir)
+	if err != nil {
+		return nil, err
+	}
+	policy, err := decodePolicySource(files)
+	if err != nil {
+		return nil, err
+	}
+	_, currentFingerprint, err := readSource(policyFile, policyDir)
+	if err != nil {
+		return nil, err
+	}
+	if fingerprint != currentFingerprint {
+		return nil, ErrPolicySourceChanged
+	}
+	return &PolicySnapshot{policy: policy, fingerprint: fingerprint}, nil
+}
+
+func readPolicySource(policyFile, policyDir string) ([]policySourceFile, [sha256.Size]byte, error) {
+	if policyFile != "" && policyDir != "" {
+		return nil, [sha256.Size]byte{}, fmt.Errorf("policy_file and policy_dir are mutually exclusive")
+	}
+	if policyFile == "" && policyDir == "" {
+		return nil, [sha256.Size]byte{}, fmt.Errorf("policy source is not configured")
+	}
+	if policyFile != "" {
+		data, err := os.ReadFile(policyFile)
+		if err != nil {
+			return nil, [sha256.Size]byte{}, fmt.Errorf("load %s: open policy: %w", filepath.Base(policyFile), err)
+		}
+		files := []policySourceFile{{name: filepath.Base(policyFile), data: data}}
+		return files, fingerprintPolicySource(files, false), nil
+	}
+	return readPolicyDir(policyDir)
+}
+
+func readPolicyDir(dir string) ([]policySourceFile, [sha256.Size]byte, error) {
 	root, err := filepath.EvalSymlinks(dir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve policy directory: %w", err)
+		return nil, [sha256.Size]byte{}, fmt.Errorf("resolve policy directory: %w", err)
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return nil, fmt.Errorf("read policy directory: %w", err)
+		return nil, [sha256.Size]byte{}, fmt.Errorf("read policy directory: %w", err)
 	}
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -103,31 +215,61 @@ func loadPolicyDir(dir string) (*Policy, error) {
 	}
 	sort.Strings(names)
 	if len(names) == 0 {
-		return nil, fmt.Errorf("policy directory contains no YAML files")
+		return nil, [sha256.Size]byte{}, fmt.Errorf("policy directory contains no YAML files")
 	}
 
-	merged := &Policy{}
+	files := make([]policySourceFile, 0, len(names))
 	for _, name := range names {
 		candidate, err := filepath.EvalSymlinks(filepath.Join(root, name))
 		if err != nil {
-			return nil, fmt.Errorf("resolve policy file %s: %w", name, err)
+			return nil, [sha256.Size]byte{}, fmt.Errorf("resolve policy file %s: %w", name, err)
 		}
 		rel, err := filepath.Rel(root, candidate)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return nil, fmt.Errorf("policy file %s points outside policy directory", name)
+			return nil, [sha256.Size]byte{}, fmt.Errorf("policy file %s points outside policy directory", name)
 		}
-		p, err := decodePolicyFile(candidate)
+		data, err := os.ReadFile(candidate)
 		if err != nil {
-			return nil, fmt.Errorf("load %s: %w", name, err)
+			return nil, [sha256.Size]byte{}, fmt.Errorf("load %s: open policy: %w", name, err)
+		}
+		files = append(files, policySourceFile{name: name, data: data})
+	}
+	return files, fingerprintPolicySource(files, true), nil
+}
+
+func fingerprintPolicySource(files []policySourceFile, includeNames bool) [sha256.Size]byte {
+	hash := sha256.New()
+	var size [8]byte
+	for _, file := range files {
+		if includeNames {
+			binary.BigEndian.PutUint64(size[:], uint64(len(file.name)))
+			_, _ = hash.Write(size[:])
+			_, _ = hash.Write([]byte(file.name))
+		}
+		binary.BigEndian.PutUint64(size[:], uint64(len(file.data)))
+		_, _ = hash.Write(size[:])
+		_, _ = hash.Write(file.data)
+	}
+	var fingerprint [sha256.Size]byte
+	copy(fingerprint[:], hash.Sum(nil))
+	return fingerprint
+}
+
+func decodePolicySource(files []policySourceFile) (*Policy, error) {
+	merged := &Policy{}
+	for _, file := range files {
+		policy, err := decodePolicyBytes(file.name, file.data)
+		if err != nil {
+			return nil, fmt.Errorf("load %s: %w", file.name, err)
 		}
 		if merged.Version == "" {
-			merged.Version = p.Version
-			merged.sourceFile = p.sourceFile
-		} else if merged.Version != p.Version {
-			return nil, fmt.Errorf("policy version mismatch: %s", name)
+			merged.Version = policy.Version
+			merged.sourceFile = policy.sourceFile
+		} else if merged.Version != policy.Version {
+			return nil, fmt.Errorf("policy version mismatch: %s", file.name)
 		}
-		merged.WebhookRules = append(merged.WebhookRules, p.WebhookRules...)
-		merged.SyncRules = append(merged.SyncRules, p.SyncRules...)
+		merged.WebhookRules = append(merged.WebhookRules, policy.WebhookRules...)
+		merged.SyncRules = append(merged.SyncRules, policy.SyncRules...)
 	}
 	if err := merged.Validate(); err != nil {
 		return nil, err
@@ -135,17 +277,8 @@ func loadPolicyDir(dir string) (*Policy, error) {
 	return merged, nil
 }
 
-func decodePolicyFile(path string) (policy *Policy, retErr error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("open policy: %w", err)
-	}
-	defer func() {
-		if err := f.Close(); err != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("close policy: %w", err))
-		}
-	}()
-	decoder := yaml.NewDecoder(f)
+func decodePolicyBytes(name string, data []byte) (*Policy, error) {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	var p Policy
 	if err := decoder.Decode(&p); err != nil {
@@ -155,7 +288,7 @@ func decodePolicyFile(path string) (policy *Policy, retErr error) {
 	if err := decoder.Decode(&extra); err != io.EOF {
 		return nil, fmt.Errorf("policy must contain exactly one YAML document")
 	}
-	p.sourceFile = filepath.Base(path)
+	p.sourceFile = filepath.Base(name)
 	for i := range p.WebhookRules {
 		p.WebhookRules[i].sourceFile = p.sourceFile
 	}
@@ -236,6 +369,30 @@ func (a *PolicyAuthorizer) AuthorizeWebhook(identity WorkloadIdentity, ref Secre
 // AuthorizeSync 依 Secret namespace 與 resource rule 判斷背景同步存取。
 func (a *PolicyAuthorizer) AuthorizeSync(namespace string, ref SecretRef) Decision {
 	return authorize(a.policy.SyncRules, namespace, "", ref, false)
+}
+
+// AuthorizeWebhook 使用方法開始時取得的單一 generation 執行判斷。
+func (a *ReloadablePolicyAuthorizer) AuthorizeWebhook(identity WorkloadIdentity, ref SecretRef) Decision {
+	if a == nil {
+		return Decision{Reason: "policy authorizer is not initialized"}
+	}
+	current := a.current.Load()
+	if current == nil || current.policy == nil {
+		return Decision{Reason: "policy authorizer is not initialized"}
+	}
+	return authorize(current.policy.WebhookRules, identity.Namespace, identity.ServiceAccount, ref, true)
+}
+
+// AuthorizeSync 使用方法開始時取得的單一 generation 執行判斷。
+func (a *ReloadablePolicyAuthorizer) AuthorizeSync(namespace string, ref SecretRef) Decision {
+	if a == nil {
+		return Decision{Reason: "policy authorizer is not initialized"}
+	}
+	current := a.current.Load()
+	if current == nil || current.policy == nil {
+		return Decision{Reason: "policy authorizer is not initialized"}
+	}
+	return authorize(current.policy.SyncRules, namespace, "", ref, false)
 }
 
 func authorize(rules []PolicyRule, namespace, serviceAccount string, ref SecretRef, checkSA bool) Decision {

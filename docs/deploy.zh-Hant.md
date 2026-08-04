@@ -95,11 +95,19 @@ kubectl apply --dry-run=server -k deployments/kustomize/overlays/prod
 1. 先執行 `make policy-validate`，同時驗證 canonical 單檔與 `configs/policies/` 目錄；CI 也會在 image build 前執行相同 gate。
 2. 確認 control plane 可為 Admission Webhook 配置 client certificate 或 bearer token。
 3. 將 client CA 或 bearer token 以 Kubernetes Secret 掛載，禁止提交 credential literal。
-4. Kubernetes deployment 預設使用 `AUTHORIZATION_POLICY_DIR=/app/policy` 載入 ConfigMap 內的多個 policy YAML；若改用 `authorization.policy_file`，不得同時設定 `policy_dir`。
+4. Kubernetes deployment 預設使用 `AUTHORIZATION_POLICY_DIR=/app/policy` 載入 ConfigMap 內的多個 policy YAML，並以 `AUTHORIZATION_RELOAD_INTERVAL_SECONDS=30` 定期重載；若改用 `authorization.policy_file`，不得同時設定 `policy_dir`。
 5. 為每個受管 namespace 建立 RoleBinding，只授予 vault-agent 對 Secret 的 `list`、`update`。
 6. 驗證 `/mutate` 使用 `443 -> 8443`，probe 與 metrics 使用 operations port `8081`。
 7. 依上方兩階段程序確認2個ready endpoints，再把failure policy切為`Fail`。
 8. 完成合法與拒絕案例後才啟用 Webhook；平台無法提供 caller credential 時維持 disabled，不得退回匿名模式。
 9. 確認 `/readyz` 啟動時先為 `503`，兩個 listeners 完成後為 `200`，收到 termination signal 後回到 `503`；`/healthz` 在 process 存活期間維持 `200`。
+
+## Policy hot reload 維運
+
+- ConfigMap 更新後的總收斂時間包含 kubelet propagation delay 與最多一個 reload interval，不保證所有 Pod 同時切換。
+- `vault_agent_policy_generation` 是 Pod 內的計數器；判斷多副本是否健康時，需同時檢查各 Pod 的 reload failure 數量與最後成功時間，不能只比較 generation 數字。
+- 無效候選、空目錄或更新中的混合來源不會發布，Pod 會保留 last-known-good policy 並維持 ready。若更新目的是撤銷權限，failure 必須立即處理，否則舊權限仍然有效。
+- 撤銷全部權限時部署有效的空規則 policy，不得刪除全部 ConfigMap keys。
+- 緊急停用 hot reload 可將 `AUTHORIZATION_RELOAD_INTERVAL_SECONDS` 設為 `0` 並 rollout；這不會停用 authorization，只會回到 startup-only 載入。
 
 Rollback 時使用`prod-fail-open`暫時解除admission阻塞，再回復Deployment；不得停用Webhook authentication、authorization或放寬RBAC。
