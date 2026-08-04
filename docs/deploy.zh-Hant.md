@@ -47,12 +47,13 @@ kubectl apply --dry-run=server -k deployments/kustomize/overlays/prod
 
 ## 安全部署順序
 
-1. 確認 control plane 可為 Admission Webhook 配置 client certificate 或 bearer token。
-2. 將 client CA 或 bearer token 以 Kubernetes Secret 掛載，禁止提交 credential literal。
-3. Kubernetes deployment 預設使用 `AUTHORIZATION_POLICY_DIR=/app/policy` 載入 ConfigMap 內的多個 policy YAML；若改用 `authorization.policy_file`，不得同時設定 `policy_dir`。
-4. 為每個受管 namespace 建立 RoleBinding，只授予 vault-agent 對 Secret 的 `list`、`update`。
-5. 驗證 `/mutate` 使用 `443 -> 8443`，probe 與 metrics 使用 operations port `8081`。
-6. 完成合法與拒絕案例後才啟用 Webhook；平台無法提供 caller credential 時維持 disabled，不得退回匿名模式。
-7. 確認 `/readyz` 正常為 `200`，收到 termination signal 後為 `503`，且 `/healthz` 在 process 存活期間維持 `200`。
+1. 先執行 `make policy-validate`，同時驗證 canonical 單檔與 `configs/policies/` 目錄；CI 也會在 image build 前執行相同 gate。
+2. 確認 control plane 可為 Admission Webhook 配置 client certificate 或 bearer token。
+3. 將 client CA 或 bearer token 以 Kubernetes Secret 掛載，禁止提交 credential literal。
+4. Kubernetes deployment 預設使用 `AUTHORIZATION_POLICY_DIR=/app/policy` 載入 ConfigMap 內的多個 policy YAML；若改用 `authorization.policy_file`，不得同時設定 `policy_dir`。
+5. 為每個受管 namespace 建立 RoleBinding，只授予 vault-agent 對 Secret 的 `list`、`update`。
+6. 驗證 `/mutate` 使用 `443 -> 8443`，probe 與 metrics 使用 operations port `8081`。
+7. 完成合法與拒絕案例後才啟用 Webhook；平台無法提供 caller credential 時維持 disabled，不得退回匿名模式。
+8. 確認 `/readyz` 正常為 `200`，收到 termination signal 後為 `503`，且 `/healthz` 在 process 存活期間維持 `200`。
 
 Rollback 時先將 Webhook auth mode 切回 disabled，再回復 Service 或 deployment；不要以放寬 RBAC 作為 rollback。

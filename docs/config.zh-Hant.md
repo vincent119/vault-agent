@@ -98,4 +98,13 @@ Vault KV v2 設定與認證（二擇一）：
 
 Kubernetes deployment 預設將 policy ConfigMap 唯讀掛載至 `/app/policy`，並以 `AUTHORIZATION_POLICY_DIR=/app/policy` 啟用多檔載入。ConfigMap 中每個 `.yaml` 或 `.yml` key 會成為目錄內的獨立 policy 檔案。
 
+部署前可使用同一個 binary 驗證單檔或整個目錄，不會載入 application config 或初始化外部 client：
+
+```bash
+vault-agent policy validate --file configs/policy.sample.yaml
+vault-agent policy validate --dir configs/policies
+```
+
+成功時 exit code 為 `0`；policy 格式或語意錯誤為 `1`；command 或 flags 使用錯誤為 `2`。錯誤只包含檔名、規則位置、rule ID 與錯誤類型，不會輸出 path prefixes、templates、keys 或完整 YAML。
+
 停用 authorization 只會略過 namespace、ServiceAccount 與 path policy；caller authentication、AdmissionReview validation 與 RBAC 不會停用。範例見 `configs/policy.sample.yaml` 與 `configs/policies/`。

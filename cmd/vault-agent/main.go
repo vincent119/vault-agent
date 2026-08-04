@@ -87,6 +87,13 @@ func waitForSyncWorker(ctx context.Context, done <-chan struct{}) error {
 }
 
 func main() {
+	if len(os.Args) > 1 {
+		os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
+	}
+	runServer()
+}
+
+func runServer() {
 	// 1. 載入設定
 	cfg, err := configs.LoadConfig()
 	if err != nil {
