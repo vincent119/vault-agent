@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-var errAuthenticationFailed = errors.New("呼叫端認證失敗")
+var errAuthenticationFailed = errors.New("caller authentication failed")
 
 // CallerIdentity 是已驗證的 Webhook 呼叫端身分。
 type CallerIdentity struct {
@@ -29,11 +29,11 @@ type BearerAuthenticator struct{ token []byte }
 func NewBearerAuthenticator(path string) (*BearerAuthenticator, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("讀取 webhook bearer token: %w", err)
+		return nil, fmt.Errorf("read webhook bearer token: %w", err)
 	}
 	token := []byte(strings.TrimSpace(string(raw)))
 	if len(token) == 0 {
-		return nil, fmt.Errorf("webhook bearer token 不得為空")
+		return nil, fmt.Errorf("webhook bearer token must not be empty")
 	}
 	return &BearerAuthenticator{token: token}, nil
 }
@@ -87,5 +87,5 @@ type DisabledAuthenticator struct{}
 
 // Authenticate 永遠拒絕請求。
 func (DisabledAuthenticator) Authenticate(*http.Request) (CallerIdentity, error) {
-	return CallerIdentity{}, errors.New("webhook 機密讀取未啟用")
+	return CallerIdentity{}, errors.New("webhook secret access is disabled")
 }

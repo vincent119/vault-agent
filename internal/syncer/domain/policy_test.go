@@ -3,6 +3,7 @@ package domain
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -21,6 +22,37 @@ func TestAuthorizer_NamespaceGlobAndPathTemplateIsolation(t *testing.T) {
 	}
 	if a.AuthorizeWebhook(identity, SecretRef{Backend: "vault", Path: "teams/team-b/db"}).Allowed {
 		t.Fatal("不得允許跨 namespace path")
+	}
+}
+
+func TestAuthorizer_SyncPathTemplateRejectsCrossNamespace(t *testing.T) {
+	p := &Policy{Version: "v1", SyncRules: []PolicyRule{{
+		ID:             "tenant-sync",
+		NamespaceGlobs: []string{"team-*"},
+		Resources: []ResourceRule{{
+			Backend:             "vault",
+			PathPrefixTemplates: []string{"teams/{{namespace}}/"},
+		}},
+	}}}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	authorizer := NewPolicyAuthorizer(p)
+	if decision := authorizer.AuthorizeSync("team-a", SecretRef{
+		Backend: "vault",
+		Path:    "teams/team-a/database",
+	}); !decision.Allowed {
+		t.Fatalf("同 namespace path 應允許，決策 = %+v", decision)
+	}
+	decision := authorizer.AuthorizeSync("team-a", SecretRef{
+		Backend: "vault",
+		Path:    "teams/team-b/database",
+	})
+	if decision.Allowed {
+		t.Fatal("跨 namespace path 不得允許")
+	}
+	if strings.Contains(decision.Reason, "team-a") || strings.Contains(decision.Reason, "team-b") {
+		t.Fatalf("拒絕理由不得包含敏感 path 資訊，實際 = %q", decision.Reason)
 	}
 }
 

@@ -134,42 +134,42 @@ type AuthorizationConfig struct {
 // Validate 驗證安全性相關的設定組合，避免啟動後降級為不安全模式。
 func (c *Config) Validate() error {
 	if c.Webhook.Port < 1 || c.Webhook.Port > 65535 {
-		return fmt.Errorf("webhook port 必須介於 1 到 65535")
+		return fmt.Errorf("webhook port must be between 1 and 65535")
 	}
 	if c.Operations.Port < 1 || c.Operations.Port > 65535 {
-		return fmt.Errorf("operations port 必須介於 1 到 65535")
+		return fmt.Errorf("operations port must be between 1 and 65535")
 	}
 	if c.Webhook.Port == c.Operations.Port {
-		return fmt.Errorf("webhook 與 operations port 不得相同")
+		return fmt.Errorf("webhook and operations ports must differ")
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(c.Webhook.AuthMode))
 	switch mode {
 	case "disabled":
 		if strings.EqualFold(c.App.Env, "prod") {
-			return fmt.Errorf("production 不允許停用 webhook 呼叫端認證")
+			return fmt.Errorf("production does not allow disabled webhook caller authentication")
 		}
 	case "mtls":
 		if strings.TrimSpace(c.Webhook.ClientCAFile) == "" {
-			return fmt.Errorf("mtls 模式必須設定 webhook.client_ca_file")
+			return fmt.Errorf("mtls mode requires webhook.client_ca_file")
 		}
 		if len(c.Webhook.AllowedPrincipals) == 0 {
-			return fmt.Errorf("mtls 模式必須設定 webhook.allowed_principals")
+			return fmt.Errorf("mtls mode requires webhook.allowed_principals")
 		}
 	case "bearer":
 		if strings.TrimSpace(c.Webhook.BearerTokenFile) == "" {
-			return fmt.Errorf("bearer 模式必須設定 webhook.bearer_token_file")
+			return fmt.Errorf("bearer mode requires webhook.bearer_token_file")
 		}
 	default:
-		return fmt.Errorf("不支援的 webhook.auth_mode: %s", c.Webhook.AuthMode)
+		return fmt.Errorf("unsupported webhook.auth_mode: %s", c.Webhook.AuthMode)
 	}
 	c.Webhook.AuthMode = mode
 
 	if c.Authorization.PolicyFile != "" && c.Authorization.PolicyDir != "" {
-		return fmt.Errorf("authorization.policy_file 與 policy_dir 不得同時設定")
+		return fmt.Errorf("authorization.policy_file and authorization.policy_dir are mutually exclusive")
 	}
 	if c.Authorization.Enabled && c.Authorization.PolicyFile == "" && c.Authorization.PolicyDir == "" {
-		return fmt.Errorf("authorization 啟用時必須設定 policy_file 或 policy_dir")
+		return fmt.Errorf("authorization requires policy_file or policy_dir when enabled")
 	}
 	return nil
 }

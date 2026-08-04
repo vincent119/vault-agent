@@ -125,6 +125,17 @@ spec:
 
 > Sync Worker 仍以 label 進行掃描過濾（見程式碼內 selector：`inject-vault-agent=true`）。
 
+### 3.1 快照與撤銷語意
+
+受管 Secret 的 `Data` 由 Sync Worker 專屬管理。外部機密 fetch 成功後，回傳的 key-value 完整快照會取代整個 `Secret.Data`，不會與現有資料 merge。
+
+- 遠端快照已缺少的 key 會從 Kubernetes Secret 移除，使機密撤銷能在下次成功同步時生效。
+- 成功取得空集合時，現有 `Secret.Data` 會被清空；若原本已為空，不會發出無效 Update。
+- fetch 失敗、未授權或 backend 未知時，保留原 `Secret.Data`，不會將錯誤解讀為空集合。
+- 即使 `inject-vault-agent.keys` 只指定部分 key，fetcher 回傳的選定快照仍會取代整個 `Secret.Data`。
+
+不要在帶有同步 label 的 Secret 中手動維護其他 key；這些 key 不屬於遠端快照，會在下次成功同步時被移除。
+
 ## Workload policy
 
 authorization 啟用時，annotation 只代表機密引用要求，不代表已獲授權。vault-agent 會依 namespace、Pod ServiceAccount、backend、path 與 keys 判斷；未匹配規則時在外部 fetch 前拒絕。

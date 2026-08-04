@@ -63,7 +63,7 @@ func (uc *MutateUseCase) Execute(ctx context.Context, req *admissionv1.Admission
 	}
 	if uc.authorization.Enabled {
 		if uc.authorization.Authorizer == nil {
-			return nil, fmt.Errorf("workload authorization 未正確初始化")
+			return nil, fmt.Errorf("workload authorization is not initialized")
 		}
 		namespace := req.Namespace
 		if namespace == "" {
@@ -78,7 +78,7 @@ func (uc *MutateUseCase) Execute(ctx context.Context, req *admissionv1.Admission
 			ServiceAccount: serviceAccount,
 		}, *ref)
 		if !decision.Allowed {
-			return nil, fmt.Errorf("workload 無權讀取指定機密: %s", decision.Reason)
+			return nil, fmt.Errorf("workload is not authorized to read the requested secret: %s", decision.Reason)
 		}
 	}
 
