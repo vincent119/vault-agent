@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,7 +14,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	"vault-agent/internal/infra/metrics"
 	"vault-agent/internal/syncer/domain"
@@ -52,8 +57,8 @@ func TestSyncWorker_UnauthorizedReferenceDoesNotFetchOrUpdate(t *testing.T) {
 	w := NewSyncWorkerUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, repo, "", time.Second,
 		AuthorizationOptions{Enabled: true, Authorizer: domain.NewPolicyAuthorizer(policy)})
 	w.syncOnce(context.Background())
-	if fetcher.calls != 0 || len(repo.updated) != 0 {
-		t.Fatalf("未授權同步不得 fetch/update，fetch=%d update=%d", fetcher.calls, len(repo.updated))
+	if fetcher.calls != 0 || repo.getCalls != 0 || len(repo.updated) != 0 {
+		t.Fatalf("未授權同步不得 fetch/get/update，fetch=%d get=%d update=%d", fetcher.calls, repo.getCalls, len(repo.updated))
 	}
 }
 
@@ -98,6 +103,9 @@ func TestSyncWorker_CrossNamespaceReferenceDoesNotFetchOrUpdate(t *testing.T) {
 		if len(repo.updated) != 0 {
 			t.Fatalf("跨 namespace 拒絕後 UpdateSecret 次數 = %d，預期 0", len(repo.updated))
 		}
+		if repo.getCalls != 0 {
+			t.Fatalf("跨 namespace 拒絕後 GetSecret 次數 = %d，預期 0", repo.getCalls)
+		}
 		if !maps.EqualFunc(repo.secrets[0].Data, original.Data, bytes.Equal) {
 			t.Fatalf("跨 namespace 拒絕後原 Data 不得改變，實際 = %v", repo.secrets[0].Data)
 		}
@@ -139,8 +147,85 @@ func TestSyncWorker_CrossNamespaceReferenceDoesNotFetchOrUpdate(t *testing.T) {
 type mockK8sRepo struct {
 	secrets   []corev1.Secret
 	listErr   error
+	latest    *corev1.Secret
+	getErr    error
+	getCalls  int
 	updated   []*corev1.Secret
 	updateErr error
+}
+
+type conflictRetryRepo struct {
+	mu           sync.Mutex
+	latest       *corev1.Secret
+	getErr       error
+	updateErrs   []error
+	getCalls     int
+	updates      []*corev1.Secret
+	getStarted   chan struct{}
+	getStartOnce sync.Once
+	blockGet     bool
+}
+
+func (*conflictRetryRepo) ListSecretsByLabel(context.Context, string, string) ([]corev1.Secret, error) {
+	return nil, nil
+}
+
+func (r *conflictRetryRepo) GetSecret(ctx context.Context, _, _ string) (*corev1.Secret, error) {
+	r.mu.Lock()
+	r.getCalls++
+	r.mu.Unlock()
+	if r.getStarted != nil {
+		r.getStartOnce.Do(func() { close(r.getStarted) })
+	}
+	if r.blockGet {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if r.getErr != nil {
+		return nil, r.getErr
+	}
+	return r.latest.DeepCopy(), nil
+}
+
+func (r *conflictRetryRepo) UpdateSecret(_ context.Context, secret *corev1.Secret) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.updates = append(r.updates, secret.DeepCopy())
+	index := len(r.updates) - 1
+	if index < len(r.updateErrs) {
+		return r.updateErrs[index]
+	}
+	return nil
+}
+
+func (r *conflictRetryRepo) counts() (int, int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.getCalls, len(r.updates)
+}
+
+func secretConflict(name string) error {
+	conflict := apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, name, errors.New("resource version conflict"))
+	return fmt.Errorf("update secret team-a/%s: %w", name, conflict)
+}
+
+func managedSecret(path, resourceVersion string) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "database",
+			Namespace:       "team-a",
+			ResourceVersion: resourceVersion,
+			Labels:          map[string]string{domain.AnnotationInject: "true"},
+			Annotations:     map[string]string{domain.AnnotationPath: path},
+		},
+		Data: map[string][]byte{"OLD": []byte("value")},
+	}
+}
+
+func newConflictTestWorker(repo K8sSecretRepo, fetcher *syncMockFetcher) *SyncWorkerUseCase {
+	w := NewSyncWorkerUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, repo, "", time.Second)
+	w.updateBackoff = wait.Backoff{Steps: 4}
+	return w
 }
 
 type blockingListRepo struct {
@@ -157,6 +242,10 @@ func (r *blockingListRepo) ListSecretsByLabel(ctx context.Context, _, _ string) 
 
 func (*blockingListRepo) UpdateSecret(context.Context, *corev1.Secret) error {
 	return nil
+}
+
+func (*blockingListRepo) GetSecret(context.Context, string, string) (*corev1.Secret, error) {
+	return nil, errors.New("unexpected GetSecret call")
 }
 
 type blockingSyncFetcher struct {
@@ -187,9 +276,200 @@ func (m *mockK8sRepo) ListSecretsByLabel(_ context.Context, _, _ string) ([]core
 	return m.secrets, m.listErr
 }
 
+func (m *mockK8sRepo) GetSecret(_ context.Context, namespace, name string) (*corev1.Secret, error) {
+	m.getCalls++
+	if m.getErr != nil {
+		return nil, m.getErr
+	}
+	if m.latest != nil {
+		return m.latest.DeepCopy(), nil
+	}
+	for i := range m.secrets {
+		if m.secrets[i].Namespace == namespace && m.secrets[i].Name == name {
+			return m.secrets[i].DeepCopy(), nil
+		}
+	}
+	return nil, errors.New("secret not found in mock repository")
+}
+
 func (m *mockK8sRepo) UpdateSecret(_ context.Context, s *corev1.Secret) error {
 	m.updated = append(m.updated, s.DeepCopy())
 	return m.updateErr
+}
+
+func TestSyncSecret_RetriesConflictWithLatestSecret(t *testing.T) {
+	initial := managedSecret("team-a/database", "1")
+	latest := managedSecret("team-a/database", "2")
+	latest.Labels["other-controller"] = "preserved"
+	latest.Annotations["other-controller"] = "preserved"
+	fetcher := &syncMockFetcher{data: map[string]string{"CURRENT": "new"}}
+	repo := &conflictRetryRepo{latest: latest, updateErrs: []error{secretConflict(initial.Name)}}
+	w := newConflictTestWorker(repo, fetcher)
+
+	if err := w.syncSecret(context.Background(), initial); err != nil {
+		t.Fatalf("syncSecret() error = %v", err)
+	}
+	getCalls, updateCalls := repo.counts()
+	if getCalls != 1 || updateCalls != 2 {
+		t.Fatalf("GET/update calls = %d/%d, want 1/2", getCalls, updateCalls)
+	}
+	if fetcher.calls != 1 {
+		t.Fatalf("FetchSecret calls = %d, want 1", fetcher.calls)
+	}
+	got := repo.updates[1]
+	if got.ResourceVersion != "2" || got.Labels["other-controller"] != "preserved" || got.Annotations["other-controller"] != "preserved" {
+		t.Fatalf("retried metadata = resourceVersion %q, labels %v, annotations %v", got.ResourceVersion, got.Labels, got.Annotations)
+	}
+	if len(got.Data) != 1 || string(got.Data["CURRENT"]) != "new" {
+		t.Fatalf("retried Data = %v, want complete remote snapshot", got.Data)
+	}
+}
+
+func TestSyncSecret_SuccessDoesNotGetLatestSecret(t *testing.T) {
+	secret := managedSecret("team-a/database", "1")
+	fetcher := &syncMockFetcher{data: map[string]string{"CURRENT": "new"}}
+	repo := &conflictRetryRepo{latest: secret}
+	w := newConflictTestWorker(repo, fetcher)
+
+	if err := w.syncSecret(context.Background(), secret); err != nil {
+		t.Fatalf("syncSecret() error = %v", err)
+	}
+	getCalls, updateCalls := repo.counts()
+	if getCalls != 0 || updateCalls != 1 {
+		t.Fatalf("GET/update calls = %d/%d, want 0/1", getCalls, updateCalls)
+	}
+}
+
+func TestSyncSecret_NonConflictUpdateErrorDoesNotRetry(t *testing.T) {
+	secret := managedSecret("team-a/database", "1")
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, secret.Name, errors.New("forbidden"))
+	fetcher := &syncMockFetcher{data: map[string]string{"CURRENT": "new"}}
+	repo := &conflictRetryRepo{latest: secret, updateErrs: []error{forbidden}}
+	w := newConflictTestWorker(repo, fetcher)
+
+	err := w.syncSecret(context.Background(), secret)
+	if !apierrors.IsForbidden(err) {
+		t.Fatalf("syncSecret() error = %v, want forbidden", err)
+	}
+	getCalls, updateCalls := repo.counts()
+	if getCalls != 0 || updateCalls != 1 {
+		t.Fatalf("GET/update calls = %d/%d, want 0/1", getCalls, updateCalls)
+	}
+}
+
+func TestSyncSecret_ConflictRetryExhausted(t *testing.T) {
+	secret := managedSecret("team-a/database", "1")
+	fetcher := &syncMockFetcher{data: map[string]string{"CURRENT": "new"}}
+	repo := &conflictRetryRepo{latest: managedSecret("team-a/database", "2"), updateErrs: []error{
+		secretConflict(secret.Name), secretConflict(secret.Name), secretConflict(secret.Name), secretConflict(secret.Name),
+	}}
+	w := newConflictTestWorker(repo, fetcher)
+
+	err := w.syncSecret(context.Background(), secret)
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("syncSecret() error = %v, want conflict", err)
+	}
+	getCalls, updateCalls := repo.counts()
+	if getCalls != 3 || updateCalls != 4 {
+		t.Fatalf("GET/update calls = %d/%d, want 3/4", getCalls, updateCalls)
+	}
+}
+
+func TestSyncSecret_ReferenceChangedDuringConflictDoesNotUpdate(t *testing.T) {
+	tests := []struct {
+		name      string
+		mutate    func(*corev1.Secret)
+		wantError string
+	}{
+		{name: "path changed", mutate: func(secret *corev1.Secret) {
+			secret.Annotations[domain.AnnotationPath] = "team-a/other"
+		}, wantError: "secret reference changed during update retry"},
+		{name: "backend changed", mutate: func(secret *corev1.Secret) {
+			secret.Annotations[domain.AnnotationBackend] = "aws"
+		}, wantError: "secret reference changed during update retry"},
+		{name: "keys changed", mutate: func(secret *corev1.Secret) {
+			secret.Annotations[domain.AnnotationKeys] = `["CURRENT"]`
+		}, wantError: "secret reference changed during update retry"},
+		{name: "path removed", mutate: func(secret *corev1.Secret) {
+			delete(secret.Annotations, domain.AnnotationPath)
+		}, wantError: "secret reference changed during update retry"},
+		{name: "keys malformed", mutate: func(secret *corev1.Secret) {
+			secret.Annotations[domain.AnnotationKeys] = `not-json`
+		}, wantError: "parse secret reference during update retry"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			secret := managedSecret("team-a/database", "1")
+			latest := managedSecret("team-a/database", "2")
+			tt.mutate(latest)
+			fetcher := &syncMockFetcher{data: map[string]string{"CURRENT": "new"}}
+			repo := &conflictRetryRepo{latest: latest, updateErrs: []error{secretConflict(secret.Name)}}
+			w := newConflictTestWorker(repo, fetcher)
+
+			err := w.syncSecret(context.Background(), secret)
+			if err == nil || apierrors.IsConflict(err) || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("syncSecret() error = %v, want %q", err, tt.wantError)
+			}
+			getCalls, updateCalls := repo.counts()
+			if getCalls != 1 || updateCalls != 1 || fetcher.calls != 1 {
+				t.Fatalf("GET/update/fetch calls = %d/%d/%d, want 1/1/1", getCalls, updateCalls, fetcher.calls)
+			}
+		})
+	}
+}
+
+func TestSyncSecret_OptInRemovedDuringConflictDoesNotUpdate(t *testing.T) {
+	secret := managedSecret("team-a/database", "1")
+	latest := managedSecret("team-a/database", "2")
+	delete(latest.Labels, domain.AnnotationInject)
+	fetcher := &syncMockFetcher{data: map[string]string{"CURRENT": "new"}}
+	repo := &conflictRetryRepo{latest: latest, updateErrs: []error{secretConflict(secret.Name)}}
+	w := newConflictTestWorker(repo, fetcher)
+
+	err := w.syncSecret(context.Background(), secret)
+	if err == nil || !strings.Contains(err.Error(), "secret is no longer opted in for synchronization") {
+		t.Fatalf("syncSecret() error = %v, want opt-in removed error", err)
+	}
+	getCalls, updateCalls := repo.counts()
+	if getCalls != 1 || updateCalls != 1 {
+		t.Fatalf("GET/update calls = %d/%d, want 1/1", getCalls, updateCalls)
+	}
+}
+
+func TestSyncSecret_ConflictRetryStopsOnContextCancellation(t *testing.T) {
+	secret := managedSecret("team-a/database", "1")
+	fetcher := &syncMockFetcher{data: map[string]string{"CURRENT": "new"}}
+	repo := &conflictRetryRepo{
+		latest:     managedSecret("team-a/database", "2"),
+		updateErrs: []error{secretConflict(secret.Name)},
+		getStarted: make(chan struct{}),
+		blockGet:   true,
+	}
+	w := newConflictTestWorker(repo, fetcher)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.syncSecret(ctx, secret) }()
+
+	select {
+	case <-repo.getStarted:
+	case err := <-done:
+		t.Fatalf("syncSecret() returned before retry GET: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("retry GET did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("syncSecret() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("syncSecret() did not stop after cancellation")
+	}
+	getCalls, updateCalls := repo.counts()
+	if getCalls != 1 || updateCalls != 1 {
+		t.Fatalf("GET/update calls = %d/%d, want 1/1", getCalls, updateCalls)
+	}
 }
 
 // newSyncWorker 建立一個用於測試的 SyncWorkerUseCase（interval=1s, nop logger）。

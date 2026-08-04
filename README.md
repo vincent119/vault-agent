@@ -89,6 +89,8 @@ kubectl apply -k deployments/kustomize/base
 ```
 
 > 若要啟用背景同步 Worker，需提供 `k8s.kubeconfig`（或以 In-Cluster 方式執行）；否則僅啟動 HTTP 端點。
+>
+> 背景同步遇到短暫的 Kubernetes update conflict 時會執行 bounded retry，且不會重複讀取外部機密。若同步 opt-in 或 backend/path/keys 在 conflict 期間改變，本輪會停止寫入並由下一輪重新驗證授權與讀取資料。
 
 ---
 
