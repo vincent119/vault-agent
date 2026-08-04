@@ -15,10 +15,10 @@
 - process contract: `commons/graceful` 取消 task context，task 返回後建立獨立 30 秒 cleanup context
 - Worker contract: task context cancellation 會立即傳到 Worker；cleanup 再 bounded wait done
 - cleanup contract: cleaners LIFO，實際順序 HTTP、Worker wait、tracer
-- deployment contract: base 未設定 termination grace或 lifecycle hook，prod overlay直接引用 base
+- deployment contract: 修正前 base 未設定 termination grace 或 lifecycle hook，prod overlay 直接引用 base
 - image contract: Chainguard static runtime 不提供 shell或 `sleep` command
 - Kubernetes contract: lifecycle handler 支援 native `sleep.seconds`；本機 `kubectl v1.33.2` 可 render 該 manifest
-- 不可假造: 不假設目標 cluster 一定接受 native sleep，release 前仍需 target-cluster dry-run
+- 驗證證據: 使用者已在目標 cluster 完成 prod overlay server-side dry-run，Kubernetes API 接受 native sleep
 
 ## Bounded Context
 
@@ -204,7 +204,7 @@ spec:
 |------|------|----------|------|
 | readiness data race | race detector failure或錯誤 status | `atomic.Bool` | main race test |
 | server error 被吞 | process誤報正常退出 | helper返回原 error | server error test |
-| native sleep 不相容 | manifest被 cluster拒絕 | target cluster dry-run；文件標註 | Kustomize render＋操作步驟 |
+| native sleep 不相容 | manifest 被 cluster 拒絕 | target cluster dry-run；文件標註 | Kustomize render 與 server-side dry-run 均通過 |
 | budget 小於總時間 | cleanup被 SIGKILL | 5＋30＋10＝45 | manifest assertions |
 | liveness 同步變 false | kubelet在 drain 中 restart | healthz維持原 handler | handler/code review |
 | cleaner順序變動 | request或 trace 遺失 | 不修改 options registration | existing lifecycle tests/code review |
@@ -216,6 +216,6 @@ spec:
 - context branch test 使用已取消 context；server error test 使用 buffered channel，均不需要 sleep。
 - manifest 只在 base 修改，prod overlay應自然繼承。
 - 使用 `kubectl kustomize` render；不要在測試中要求 live cluster credential。
-- target cluster 的 server-side dry-run 是 release gate，不假造本地已完成。
+- target cluster 的 server-side dry-run release gate 已由使用者執行並通過；此結果不代表實際 rollout 的 request drain 已完成端對端驗證。
 - 若 native sleep 必須支援更舊 cluster，需另行決定 fallback，不在本 spec 偷換 exec hook。
 - `_workspace/` 不屬於本 spec，不納入提交。

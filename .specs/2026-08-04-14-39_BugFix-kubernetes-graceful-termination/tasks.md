@@ -157,6 +157,7 @@ Status: Complete
     - [x] manifest 無 exec/shell sleep
     - [x] base/prod render一致
     - [x] 文件清楚記錄 5/30/45與 target cluster dry-run
+    - [x] target cluster server-side dry-run 接受 native lifecycle sleep
     - [x] runtime訊息為英文且無機密值
     - [x] `git diff --check` 通過
 
@@ -185,17 +186,18 @@ rg -n "^#|^##|^###|Boundary:|Depends:|Implementation Notes|Status:" .specs/2026-
 - 2026-08-04: V1 requirements A-E 全數通過；main tests 與 base/prod manifest field counts 符合預期。
 - 2026-08-04: V2 `go test -race -count=1 ./...` 與 `go vet ./...` 通過，Worker、Webhook、Secret sync 與既有 cleanup 無回歸。
 - 2026-08-04: V3 `golangci-lint run ./...` 回報 0 issues；格式、Kustomize render、Boundary 與 diff 檢查通過。
-- application cleanup budget 固定 30 秒；base Deployment 尚未設定 termination grace。
-- container 使用 Chainguard static image，不可依賴 exec `sleep`；目前 Kubernetes API 與本機 `kubectl v1.33.2` 支援 native sleep action。
-- prod overlay直接繼承 base Deployment，預期不需新增 overlay patch。
+- 2026-08-04: 使用者在目標 cluster 執行 `kubectl apply --dry-run=server -k deployments/kustomize/overlays/prod`，所有資源均通過，Deployment API 接受 native lifecycle sleep。
+- application cleanup budget 固定 30 秒；base Deployment 已設定 termination grace 45 秒。
+- container 使用 Chainguard static image，不可依賴 exec `sleep`；本機 render 與目標 cluster server-side dry-run 均支援 native sleep action。
+- prod overlay 直接繼承 base Deployment，已確認無須新增 overlay patch。
 
 ## 驗證結果摘要
 
 - 新行為驗證: readiness 與兩個 lifecycle exit path 測試全部通過
 - 回歸驗證: 全套 race test、vet 與 lint 通過
-- manifest驗證: base/prod render 成功，各只有一組 termination 45、native sleep 5，無 exec
+- manifest驗證: base/prod render 成功，各只有一組 termination 45、native sleep 5，無 exec；目標 cluster server-side dry-run 通過
 - 文件一致性: README、繁中部署文件、requirements/design/tasks 與 5/30/45 實作一致
-- 剩餘風險: target cluster若不支援 native sleep，需要 release前決定相容性方案
+- 剩餘風險: 尚未以實際 rollout 量測 preStop、SIGTERM、request drain 與 cleanup 的完整時間軸
 
 ## 後續改善
 

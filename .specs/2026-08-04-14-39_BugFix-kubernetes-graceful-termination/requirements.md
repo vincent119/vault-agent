@@ -149,12 +149,13 @@ operations server 尚未完成 Shutdown 時，`/healthz` 仍回傳 `200`，`/rea
 - 執行 main package race test，驗證 atomic readiness state。
 - `kubectl kustomize deployments/kustomize/base` 與 prod overlay都必須成功。
 - render 後人工或 script 檢查 termination 45、native sleep 5 與無 exec sleep。
+- 在目標 cluster 執行 prod overlay 的 server-side dry-run，確認 Kubernetes API 接受 native lifecycle sleep。
 - 執行 `go test -race -count=1 ./...`、`go vet ./...`、`golangci-lint run ./...`。
 - 執行 `gofmt -l`、`git diff --check` 與 Boundary 檢查。
 
 ## 已知風險
 
-- native lifecycle sleep 需要目標 Kubernetes cluster 支援該 API 欄位；部署前需以目標 cluster dry-run 驗證。
+- 目標 cluster 的 server-side dry-run 已接受 native lifecycle sleep；實際 rollout 的 preStop、SIGTERM 與 cleanup 時間軸仍待端對端量測。
 - 5 秒是 bounded propagation window，不保證所有網路元件都完成更新。
 - readiness 只有在 SIGTERM 送達後變更；preStop 階段的 Endpoint drain 主要依賴 Pod terminating 狀態。
 - application cleanup 超過 30 秒時仍會由既有 context timeout 結束，45 秒 Pod budget 不延長 application cleanup。
