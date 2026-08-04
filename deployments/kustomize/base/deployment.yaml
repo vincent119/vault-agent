@@ -37,10 +37,15 @@ spec:
         runAsUser: 10000
         runAsGroup: 10000
         fsGroup: 10000
+      terminationGracePeriodSeconds: 45
       containers:
         - image: vault-agent
           imagePullPolicy: Always
           name: vault-agent
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
           volumeMounts:
             - name: vault-agent-tls
               readOnly: true
