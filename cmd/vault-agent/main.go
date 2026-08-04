@@ -26,6 +26,32 @@ import (
 	"go.uber.org/zap"
 )
 
+type syncWorkerRunner interface {
+	Run(context.Context)
+}
+
+func startSyncWorker(parent context.Context, worker syncWorkerRunner) (context.CancelFunc, <-chan struct{}) {
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.Run(ctx)
+	}()
+	return cancel, done
+}
+
+func waitForSyncWorker(ctx context.Context, done <-chan struct{}) error {
+	if done == nil {
+		return fmt.Errorf("sync worker done channel is nil")
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("wait for sync worker: %w", ctx.Err())
+	}
+}
+
 func main() {
 	// 1. 載入設定
 	cfg, err := configs.LoadConfig()
@@ -181,9 +207,12 @@ func main() {
 
 	// 8. 組裝 graceful 主任務：啟動 Sync Worker（若有）+ HTTP Server，等候訊號
 	tlsCfg := cfg.TLS
+	var syncWorkerDone <-chan struct{}
 	task := func(ctx context.Context) error {
 		if syncWorker != nil {
-			go syncWorker.Run(ctx)
+			cancelWorker, done := startSyncWorker(ctx, syncWorker)
+			defer cancelWorker()
+			syncWorkerDone = done
 		}
 		errCh := make(chan error, 2)
 		serve := func(run func() error) {
@@ -207,10 +236,17 @@ func main() {
 	opts := []graceful.Option{
 		graceful.WithTimeout(30 * time.Second),
 	}
+	// graceful 以 LIFO 執行 cleaners；依此註冊才能先停止 HTTP、再等待 Worker、最後關閉 tracer。
 	if shutdownTracer != nil {
 		opts = append(opts, graceful.WithCleanup(func(ctx context.Context) error {
 			log.Info("shutting down tracer...")
 			return shutdownTracer(ctx)
+		}))
+	}
+	if syncWorker != nil {
+		opts = append(opts, graceful.WithCleanup(func(ctx context.Context) error {
+			log.Info("waiting for sync worker to stop")
+			return waitForSyncWorker(ctx, syncWorkerDone)
 		}))
 	}
 	opts = append(opts, graceful.WithCleanup(func(ctx context.Context) error {
