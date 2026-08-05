@@ -131,3 +131,12 @@ func TestPolicyReloader_RunStopsWithContext(t *testing.T) {
 		t.Fatal("policy ticker must stop")
 	}
 }
+
+func TestRealPolicyTicker_ExposesTickerChannel(t *testing.T) {
+	ticker := time.NewTicker(time.Hour)
+	t.Cleanup(ticker.Stop)
+	wrapped := realPolicyTicker{Ticker: ticker}
+	if wrapped.Chan() != ticker.C {
+		t.Fatal("Chan() did not expose the underlying ticker channel")
+	}
+}

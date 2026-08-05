@@ -499,7 +499,10 @@ func buildWebhookSecurity(cfg *configs.Config) (delivery.RequestAuthenticator, *
 		return delivery.DisabledAuthenticator{}, tlsConfig, nil
 	case "bearer":
 		authenticator, err := delivery.NewBearerAuthenticator(cfg.Webhook.BearerTokenFile)
-		return authenticator, tlsConfig, err
+		if err != nil {
+			return nil, tlsConfig, err
+		}
+		return authenticator, tlsConfig, nil
 	case "mtls":
 		pem, err := os.ReadFile(cfg.Webhook.ClientCAFile)
 		if err != nil {

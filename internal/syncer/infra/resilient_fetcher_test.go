@@ -345,3 +345,171 @@ func waitForFlightWaiters(t *testing.T, fetcher *ResilientSecretFetcher, want in
 		}
 	}
 }
+
+func TestResilientSecretFetcher_Backoff(t *testing.T) {
+	fetcher := &ResilientSecretFetcher{options: ResilienceOptions{
+		InitialBackoff: time.Millisecond,
+		MaxBackoff:     4 * time.Millisecond,
+	}}
+	tests := []struct {
+		attempt int
+		want    time.Duration
+	}{
+		{attempt: 1, want: time.Millisecond},
+		{attempt: 2, want: 2 * time.Millisecond},
+		{attempt: 3, want: 4 * time.Millisecond},
+		{attempt: 4, want: 4 * time.Millisecond},
+	}
+	for _, tt := range tests {
+		if got := fetcher.backoff(tt.attempt); got != tt.want {
+			t.Fatalf("backoff(%d) = %v, want %v", tt.attempt, got, tt.want)
+		}
+	}
+
+	fetcher.options.InitialBackoff = 8 * time.Millisecond
+	if got := fetcher.backoff(1); got != fetcher.options.MaxBackoff {
+		t.Fatalf("backoff above maximum = %v, want %v", got, fetcher.options.MaxBackoff)
+	}
+}
+
+func TestSleepWithContext(t *testing.T) {
+	if err := sleepWithContext(context.Background(), 0); err != nil {
+		t.Fatalf("sleepWithContext() error = %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := sleepWithContext(ctx, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Fatalf("sleepWithContext() error = %v, want context.Canceled", err)
+	}
+}
+
+func TestFullJitter(t *testing.T) {
+	if got := fullJitter(0); got != 0 {
+		t.Fatalf("fullJitter(0) = %v, want 0", got)
+	}
+	if got := fullJitter(-time.Second); got != 0 {
+		t.Fatalf("fullJitter(-1s) = %v, want 0", got)
+	}
+	for range 100 {
+		got := fullJitter(5 * time.Millisecond)
+		if got < 0 || got > 5*time.Millisecond {
+			t.Fatalf("fullJitter() = %v, want value within range", got)
+		}
+	}
+}
+
+func TestNewResilientSecretFetcher_RejectsInvalidConfiguration(t *testing.T) {
+	validFetcher := &scriptedSecretFetcher{}
+	tests := []struct {
+		name    string
+		backend string
+		next    domain.SecretFetcher
+		options ResilienceOptions
+	}{
+		{name: "unsupported backend", backend: "gcp", next: validFetcher, options: testResilienceOptions()},
+		{name: "nil fetcher", backend: "vault", options: testResilienceOptions()},
+		{
+			name:    "invalid options",
+			backend: "vault",
+			next:    validFetcher,
+			options: ResilienceOptions{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fetcher, err := NewResilientSecretFetcher(tt.backend, tt.next, tt.options)
+			if err == nil || fetcher != nil {
+				t.Fatalf("NewResilientSecretFetcher() = (%T, %v), want nil and error", fetcher, err)
+			}
+		})
+	}
+}
+
+func TestResilientSecretFetcher_PreCanceledRequest(t *testing.T) {
+	next := &scriptedSecretFetcher{}
+	fetcher := newTestResilientFetcher(t, "vault", next, testResilienceOptions())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := fetcher.FetchSecret(ctx, "team/app", nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("FetchSecret() error = %v, want context.Canceled", err)
+	}
+	if next.callCount() != 0 {
+		t.Fatalf("backend calls = %d, want 0", next.callCount())
+	}
+}
+
+func TestResilientSecretFetcher_ExhaustsRetryAttempts(t *testing.T) {
+	next := &scriptedSecretFetcher{errors: []error{
+		domain.ErrSecretFetchRetryable,
+		domain.ErrSecretFetchRetryable,
+		domain.ErrSecretFetchRetryable,
+	}}
+	fetcher := newTestResilientFetcher(t, "vault", next, testResilienceOptions())
+	fetcher.sleep = func(context.Context, time.Duration) error { return nil }
+	fetcher.jitter = func(delay time.Duration) time.Duration { return delay }
+
+	_, err := fetcher.FetchSecret(t.Context(), "team/app", nil)
+	if !errors.Is(err, domain.ErrSecretFetchFailed) {
+		t.Fatalf("FetchSecret() error = %v, want terminal fetch failure", err)
+	}
+	if next.callCount() != 3 {
+		t.Fatalf("backend calls = %d, want 3", next.callCount())
+	}
+}
+
+func TestResilientSecretFetcher_AcquireQueuedSlot(t *testing.T) {
+	fetcher := newTestResilientFetcher(t, "vault", &scriptedSecretFetcher{}, testResilienceOptions())
+	fetcher.active <- struct{}{}
+	type acquireResult struct {
+		release func()
+		err     error
+	}
+	result := make(chan acquireResult, 1)
+	go func() {
+		release, err := fetcher.acquire(t.Context())
+		result <- acquireResult{release: release, err: err}
+	}()
+	waitForQueueDepth(t, fetcher, 1)
+	<-fetcher.active
+
+	acquired := <-result
+	if acquired.err != nil || acquired.release == nil {
+		t.Fatalf("acquire() release nil = %v, error = %v; want false and nil", acquired.release == nil, acquired.err)
+	}
+	acquired.release()
+	if len(fetcher.active) != 0 || len(fetcher.queued) != 0 {
+		t.Fatalf("bulkhead depths = active %d queued %d, want 0/0", len(fetcher.active), len(fetcher.queued))
+	}
+}
+
+func TestResilientSecretFetcher_AcquireQueueCancellation(t *testing.T) {
+	fetcher := newTestResilientFetcher(t, "aws", &scriptedSecretFetcher{}, testResilienceOptions())
+	fetcher.active <- struct{}{}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	release, err := fetcher.acquire(ctx)
+	if !errors.Is(err, context.Canceled) || release != nil {
+		t.Fatalf("acquire() release nil = %v, error = %v; want true and context.Canceled", release == nil, err)
+	}
+	<-fetcher.active
+	if len(fetcher.queued) != 0 {
+		t.Fatalf("queue depth = %d, want 0 after cancellation", len(fetcher.queued))
+	}
+}
+
+func waitForQueueDepth(t *testing.T, fetcher *ResilientSecretFetcher, want int) {
+	t.Helper()
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for len(fetcher.queued) != want {
+		select {
+		case <-deadline.C:
+			t.Fatalf("queue depth = %d, want %d", len(fetcher.queued), want)
+		case <-ticker.C:
+		}
+	}
+}

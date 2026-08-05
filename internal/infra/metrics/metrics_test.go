@@ -1,8 +1,11 @@
 package metrics
 
 import (
+	"encoding/base64"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -169,5 +172,65 @@ func TestInitMetrics_InitializesFixedSecretFetchSeries(t *testing.T) {
 		if got := gatherMetricFamily(t, name); got != count {
 			t.Fatalf("metric %q series = %d, want %d", name, got, count)
 		}
+	}
+}
+
+func TestWrapWithBasicAuth_DisabledReturnsOriginalHandler(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	handler := WrapWithBasicAuth(next, "")
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("response status = %d, want %d", recorder.Code, http.StatusNoContent)
+	}
+}
+
+func TestWrapWithBasicAuth_Authentication(t *testing.T) {
+	const credentials = "metrics-user:metrics-password"
+	validHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte(credentials))
+	tests := []struct {
+		name             string
+		header           string
+		wantStatus       int
+		wantAuthenticate bool
+		wantChallenge    bool
+	}{
+		{name: "missing header", wantStatus: http.StatusUnauthorized, wantChallenge: true},
+		{name: "wrong scheme", header: "Bearer token", wantStatus: http.StatusUnauthorized, wantChallenge: true},
+		{name: "wrong credentials", header: "Basic invalid", wantStatus: http.StatusUnauthorized},
+		{name: "valid credentials", header: validHeader, wantStatus: http.StatusNoContent, wantAuthenticate: true},
+		{name: "valid credentials with whitespace", header: "  " + validHeader + "  ", wantStatus: http.StatusUnauthorized, wantChallenge: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			called := false
+			next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				called = true
+				w.WriteHeader(http.StatusNoContent)
+			})
+			handler := WrapWithBasicAuth(next, credentials)
+			request := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+			if tt.header != "" {
+				request.Header.Set("Authorization", tt.header)
+			}
+			recorder := httptest.NewRecorder()
+
+			handler.ServeHTTP(recorder, request)
+
+			if recorder.Code != tt.wantStatus {
+				t.Fatalf("response status = %d, want %d", recorder.Code, tt.wantStatus)
+			}
+			if called != tt.wantAuthenticate {
+				t.Fatalf("next handler called = %v, want %v", called, tt.wantAuthenticate)
+			}
+			challenge := recorder.Header().Get("WWW-Authenticate")
+			if (challenge != "") != tt.wantChallenge {
+				t.Fatalf("authentication challenge = %q, want present %v", challenge, tt.wantChallenge)
+			}
+		})
 	}
 }

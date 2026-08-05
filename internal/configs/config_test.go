@@ -198,3 +198,87 @@ func TestConfig_ListenerPorts(t *testing.T) {
 		t.Fatal("listener ports must differ")
 	}
 }
+
+func TestAppConfig_Addr(t *testing.T) {
+	tests := []struct {
+		name string
+		port int
+		want string
+	}{
+		{name: "default port", want: ":8080"},
+		{name: "configured port", port: 9090, want: ":9090"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := (AppConfig{Port: tt.port}).Addr(); got != tt.want {
+				t.Fatalf("Addr() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestConfig_AdditionalSecurityValidation(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{name: "webhook port below range", mutate: func(c *Config) { c.Webhook.Port = 0 }},
+		{name: "webhook port above range", mutate: func(c *Config) { c.Webhook.Port = 65536 }},
+		{name: "operations port below range", mutate: func(c *Config) { c.Operations.Port = 0 }},
+		{name: "operations port above range", mutate: func(c *Config) { c.Operations.Port = 65536 }},
+		{
+			name: "mtls without client CA",
+			mutate: func(c *Config) {
+				c.Webhook.AuthMode = "mtls"
+				c.Webhook.ClientCAFile = ""
+				c.Webhook.AllowedPrincipals = []string{"client"}
+			},
+		},
+		{
+			name: "mtls without allowed principals",
+			mutate: func(c *Config) {
+				c.Webhook.AuthMode = "mtls"
+				c.Webhook.ClientCAFile = "/run/secrets/ca.crt"
+				c.Webhook.AllowedPrincipals = nil
+			},
+		},
+		{
+			name: "bearer without token file",
+			mutate: func(c *Config) {
+				c.Webhook.AuthMode = "bearer"
+				c.Webhook.BearerTokenFile = " "
+			},
+		},
+		{name: "zero maximum backoff", mutate: func(c *Config) { c.SecretFetch.MaxBackoffMilliseconds = 0 }},
+		{name: "timeout duration overflow", mutate: func(c *Config) { c.SecretFetch.TimeoutSeconds = int(^uint(0) >> 1) }},
+		{
+			name: "initial backoff duration overflow",
+			mutate: func(c *Config) {
+				maximum := int(^uint(0) >> 1)
+				c.SecretFetch.InitialBackoffMilliseconds = maximum
+				c.SecretFetch.MaxBackoffMilliseconds = maximum
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			tt.mutate(&cfg)
+			if err := cfg.Validate(); err == nil {
+				t.Fatal("Validate() error = nil, want validation failure")
+			}
+		})
+	}
+}
+
+func TestConfig_NormalizesWebhookAuthMode(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.Webhook.AuthMode = "  BeArEr  "
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() error = %v", err)
+	}
+	if cfg.Webhook.AuthMode != "bearer" {
+		t.Fatalf("normalized auth mode = %q, want bearer", cfg.Webhook.AuthMode)
+	}
+}
