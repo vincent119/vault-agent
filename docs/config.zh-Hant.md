@@ -23,19 +23,21 @@ Vault-Agent 的設定讀取優先序為：
 
 ### `log`
 
-對應 `github.com/vincent119/zlogger` 的 `Config`：
+對應 `github.com/vincent119/zlogger` v1.1.0。vault-agent會將已解析的`LogConfig`轉成`ConfigPatch`，再由zlogger正規化並嚴格驗證：
 
 - `log.level`：`debug/info/warn/error/fatal`
 - `log.format`：`console/json`
-- `log.outputs`：`[console]` 或 `["file"]` 或混用
-- `log.log_path`：file output 目錄
-- `log.file_name`：file output 檔名（空則依日期）
+- `log.outputs`：`[console]`、`["file"]`或混用；至少一項，只接受`console/file`且不得重複
+- `log.log_path`：file output的base directory；未提供時使用`./logs`
+- `log.file_name`：file output的安全leaf name，禁止路徑分隔符、NUL、絕對路徑及Windows drive prefix；空值依日期命名
 - `log.add_caller`：是否顯示 caller
 - `log.add_stacktrace`：是否輸出 stacktrace
 - `log.development`：開發模式
 - `log.color_enabled`：console 顏色
 
 > `app.env=prod` 時會覆寫部分行為（強制 `format=json`、`development=false`、`color_enabled=false`），避免 production console/color/development 設定誤用。
+
+未知level／format／output、重複output與不安全`file_name`會讓logger初始化失敗並停止server啟動，不會靜默fallback。明確的bool `false`會被保留。JSON輸出不會包含ANSI顏色控制碼；新建file output目錄與檔案使用zlogger安全預設權限`0700`與`0600`，既有物件權限不會被修改。
 
 ### `vault`
 
