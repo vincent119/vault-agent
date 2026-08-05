@@ -68,7 +68,15 @@ flowchart TB
         L --> M[FetchSecret path, keys]
         M --> N[client.KVv2 mountPath.Get path]
         N --> O[Vault API GET<br/>/v1/mount/data/path]
-        O --> P{keys 為空?}
+        O --> T{403 且使用<br/>Kubernetes Auth?}
+        T -->|否| P{keys 為空?}
+        T -->|是| U{同 generation<br/>已有 leader?}
+        U -->|是| V[等待共享結果]
+        U -->|否| W[重新讀取目前 SA JWT<br/>建立新 KubernetesAuth]
+        W --> X[Vault login<br/>SetToken · generation + 1]
+        X --> V
+        V --> Y[驗證重讀一次]
+        Y --> P
         P -->|是| Q[回傳全部 key-value]
         P -->|否| R[只回傳指定 keys]
         Q --> S[map string string]
@@ -91,12 +99,14 @@ flowchart TB
 | ---- | ---------------------------------------------------------------------------------------------------- |
 | 1    | 設定 `vault.auth_k8s_path`（Vault 內 K8s auth mount 路徑）、`vault.auth_k8s_role`（Vault role 名稱） |
 | 2    | `NewVaultClientWithK8sAuth(ctx, address, mountPath, authPath, role)`                                 |
-| 3    | SDK 從 Pod 內讀取 ServiceAccount JWT（預設 `/var/run/secrets/kubernetes.io/serviceaccount/token`）   |
+| 3    | 每次建立`KubernetesAuth`時，SDK從Pod內讀取目前的ServiceAccount JWT（預設`/var/run/secrets/kubernetes.io/serviceaccount/token`） |
 | 4    | 呼叫 Vault `POST auth/{authPath}/login`，body 含 `role` 與 `jwt`                                     |
 | 5    | Vault 使用該 auth 設定的 `token_reviewer_jwt` 呼叫 K8s TokenReview API 驗證此 JWT                    |
 | 6    | 驗證通過後 Vault 依 role 綁定的 policy 簽發 `ClientToken`                                            |
 | 7    | vault-agent 對 client `SetToken(ClientToken)`，之後與 Token 認證相同                                 |
-| 8    | 之後 `FetchSecret(ctx, path, keys)` 使用此 token 呼叫 KV v2 API 取得 value                           |
+| 8    | 之後`FetchSecret(ctx, path, keys)`使用此token呼叫KV v2 API取得value                                  |
+| 9    | Secret read回傳403時，由同generation的單一leader重新讀取JWT、建立新authenticator並登入；其他waiter共用結果 |
+| 10   | 每個logical fetch最多一次重新認證與一次驗證重讀；失敗時不回退舊JWT                                  |
 
 ### 2.4 時序概念（K8s Auth）
 
@@ -113,8 +123,17 @@ sequenceDiagram
     Note over Agent: SetToken(client_token)
 
     Agent->>Vault: GET /v1/org/data/uat/xxx
+    Vault-->>Agent: 403
+    Note over Agent: 單一 leader 重新讀取目前 SA JWT<br/>並建立新的 KubernetesAuth
+    Agent->>Vault: POST auth/uat-eks/login<br/>{ role, latest jwt }
+    Vault->>K8s: TokenReview(latest jwt)
+    K8s-->>Vault: { uid, ... }
+    Vault-->>Agent: { auth: { new_client_token } }
+    Agent->>Vault: GET /v1/org/data/uat/xxx<br/>僅驗證重讀一次
     Vault-->>Agent: { data: { data: { key: "val" } } }
 ```
+
+重新認證不會在每個Secret請求讀取ServiceAccount token，也不使用背景watcher。只有403觸發的single-leader recovery與初次登入會建立新authenticator；static token模式不會進入此流程。
 
 ---
 

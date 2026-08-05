@@ -9,7 +9,6 @@ import (
 	"sync"
 
 	vault "github.com/hashicorp/vault/api"
-	"github.com/hashicorp/vault/api/auth/kubernetes"
 	"github.com/vincent119/zlogger"
 
 	"vault-agent/internal/syncer/domain"
@@ -17,9 +16,9 @@ import (
 
 // VaultClient 實作 domain.SecretFetcher 介面，從 HashiCorp Vault 讀取機密資料。
 type VaultClient struct {
-	client    *vault.Client
-	mountPath string                       // KV v2 mount 名稱，如 "secret"
-	k8sAuth   vaultKubernetesAuthenticator // 非 nil 時支援 token 過期後自動重新認證
+	client         *vault.Client
+	mountPath      string                     // KV v2 mount 名稱，如 "secret"
+	k8sAuthFactory vaultKubernetesAuthFactory // 非 nil 時支援 token 過期後自動重新認證
 
 	authMu          sync.Mutex
 	tokenGeneration uint64
@@ -28,6 +27,10 @@ type VaultClient struct {
 
 type vaultKubernetesAuthenticator interface {
 	Login(context.Context, *vault.Client) (*vault.Secret, error)
+}
+
+type vaultKubernetesAuthFactory interface {
+	New(context.Context) (vaultKubernetesAuthenticator, error)
 }
 
 type vaultReauth struct {
@@ -63,6 +66,11 @@ func NewVaultClient(address, token, mountPath string) (*VaultClient, error) {
 // authPath 為 Vault 內 K8s auth 的 mount 路徑（如 im-devops-eks、kubernetes）；
 // role 為 Vault 內對應的 role 名稱（如 vault-agent）。Pod 內預設讀取 ServiceAccount JWT。
 func NewVaultClientWithK8sAuth(ctx context.Context, address, mountPath, authPath, role string) (*VaultClient, error) {
+	factory := newFileVaultKubernetesAuthFactory(role, authPath, defaultServiceAccountTokenPath)
+	return newVaultClientWithK8sAuthFactory(ctx, address, mountPath, factory)
+}
+
+func newVaultClientWithK8sAuthFactory(ctx context.Context, address, mountPath string, factory vaultKubernetesAuthFactory) (*VaultClient, error) {
 	cfg := vault.DefaultConfig()
 	cfg.Address = address
 	cfg.MaxRetries = 0
@@ -73,8 +81,7 @@ func NewVaultClientWithK8sAuth(ctx context.Context, address, mountPath, authPath
 		return nil, fmt.Errorf("vault client initialization failed")
 	}
 
-	opts := []kubernetes.LoginOption{kubernetes.WithMountPath(authPath)}
-	k8sAuth, err := kubernetes.NewKubernetesAuth(role, opts...)
+	k8sAuth, err := factory.New(ctx)
 	if err != nil {
 		zlogger.Error("vault kubernetes auth init failed", zlogger.String("error.category", "authentication_initialization_failed"))
 		return nil, fmt.Errorf("vault kubernetes authentication initialization failed")
@@ -85,8 +92,8 @@ func NewVaultClientWithK8sAuth(ctx context.Context, address, mountPath, authPath
 		zlogger.Error("vault kubernetes login failed", zlogger.String("error.category", "authentication_failed"))
 		return nil, fmt.Errorf("vault kubernetes login failed")
 	}
-	if secret == nil || secret.Auth == nil {
-		zlogger.Error("vault kubernetes login returned empty auth", zlogger.String("vault.address", address), zlogger.String("vault.auth_k8s_path", authPath), zlogger.String("vault.auth_k8s_role", role))
+	if secret == nil || secret.Auth == nil || secret.Auth.ClientToken == "" {
+		zlogger.Error("vault kubernetes login returned empty auth", zlogger.String("error.category", "authentication_response_invalid"))
 		return nil, fmt.Errorf("vault kubernetes login: empty auth response")
 	}
 	c.SetToken(secret.Auth.ClientToken)
@@ -95,17 +102,21 @@ func NewVaultClientWithK8sAuth(ctx context.Context, address, mountPath, authPath
 		mountPath = "secret"
 	}
 	zlogger.Info("vault client created (kubernetes auth)", zlogger.String("vault.mount_path", mountPath))
-	return &VaultClient{client: c, mountPath: mountPath, k8sAuth: k8sAuth}, nil
+	return &VaultClient{client: c, mountPath: mountPath, k8sAuthFactory: factory}, nil
 }
 
 // reAuthenticate 使用 Kubernetes auth 重新登入 Vault，並更新 client token generation。
 func (vc *VaultClient) reAuthenticate(ctx context.Context) error {
-	secret, err := vc.k8sAuth.Login(ctx, vc.client)
+	k8sAuth, err := vc.k8sAuthFactory.New(ctx)
 	if err != nil {
-		return fmt.Errorf("vault re-auth login: %w", err)
+		return fmt.Errorf("vault re-authentication initialization failed")
 	}
-	if secret == nil || secret.Auth == nil {
-		return fmt.Errorf("vault re-auth: empty auth response")
+	secret, err := k8sAuth.Login(ctx, vc.client)
+	if err != nil {
+		return fmt.Errorf("vault re-authentication login failed")
+	}
+	if secret == nil || secret.Auth == nil || secret.Auth.ClientToken == "" {
+		return fmt.Errorf("vault re-authentication response invalid")
 	}
 	vc.authMu.Lock()
 	vc.client.SetToken(secret.Auth.ClientToken)
@@ -220,7 +231,7 @@ func (vc *VaultClient) FetchSecret(ctx context.Context, path string, keys []stri
 	zlogger.DebugContext(ctx, "fetching secret from vault", zlogger.Int("secret.keys_count", len(keys)))
 	generation := vc.currentTokenGeneration()
 	secret, err := vc.client.KVv2(vc.mountPath).Get(ctx, path)
-	if err != nil && vc.k8sAuth != nil && isVaultPermissionDenied(err) {
+	if err != nil && vc.k8sAuthFactory != nil && isVaultPermissionDenied(err) {
 		zlogger.WarnContext(ctx, "vault token expired or permission denied, re-authenticating",
 			zlogger.String("error.category", "vault_authentication_failed"),
 		)
