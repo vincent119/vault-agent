@@ -103,6 +103,8 @@ The AWS SDK uses its default credential chain. EKS should provide Pod-scoped per
 | Empty `k8s.namespace` | Scan every namespace visible through the current RBAC permissions |
 | Non-empty `k8s.namespace` | Scan only the specified namespace |
 
+The Kustomize base enables single-namespace mode with `K8S_NAMESPACE=vault-agent`. A RoleBinding in that namespace grants Secret `get`, `list`, and `update`. Do not leave this value empty when Vault-Agent has only a namespace-scoped RoleBinding.
+
 ### 4.2 `sync`
 
 | Field | Default | Description |
@@ -149,6 +151,16 @@ The webhook path performs caller authentication, AdmissionReview contract valida
 | `webhook.client_ca_file` | mTLS client CA file |
 | `webhook.allowed_principals` | Caller principals allowed by mTLS |
 | `webhook.bearer_token_file` | Bearer token file. Token literals are not accepted |
+
+`webhook.auth_mode` is a string enum, not a Boolean. YAML and environment variables must use `"mtls"`, `"bearer"`, or `"disabled"`. Values such as `true`, `false`, `"true"`, and `"false"` are invalid and cause startup validation to report `unsupported webhook.auth_mode`.
+
+The application default is `disabled`, while the Kubernetes base and production manifests override it with `WEBHOOK_AUTH_MODE=bearer`. Production rejects `disabled`. Bearer mode also requires `webhook.bearer_token_file` to reference an existing readable file whose content matches the bearer token sent by the API Server when it calls the webhook.
+
+```yaml
+webhook:
+  auth_mode: "bearer"
+  bearer_token_file: /etc/vault-agent/webhook-auth/token
+```
 
 ### 6.2 Workload authorization
 

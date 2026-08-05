@@ -103,6 +103,8 @@ AWS SDK 使用預設 credential chain。EKS 應透過 EKS Pod Identity 或 IRSA 
 | `k8s.namespace` 為空 | Sync Worker 掃描目前 RBAC 可見的所有 namespaces |
 | `k8s.namespace` 非空 | Sync Worker 只掃描指定 namespace |
 
+Kustomize base 透過 `K8S_NAMESPACE=vault-agent` 啟用單一 namespace 模式，並以同一 namespace 的 RoleBinding 授予 Secret `get`、`list`、`update`。不要在只有 namespace-scoped RoleBinding 時將此值設為空。
+
 ### 4.2 `sync`
 
 | 欄位 | 預設值 | 說明 |
@@ -149,6 +151,16 @@ AWS SDK 使用預設 credential chain。EKS 應透過 EKS Pod Identity 或 IRSA 
 | `webhook.client_ca_file` | mTLS client CA 檔案 |
 | `webhook.allowed_principals` | mTLS 允許的 caller principals |
 | `webhook.bearer_token_file` | Bearer token 檔案，不接受 token literal |
+
+`webhook.auth_mode` 是字串 enum，不是 boolean。YAML 與環境變數必須使用 `"mtls"`、`"bearer"` 或 `"disabled"`。`true`、`false`、`"true"` 與 `"false"` 都是無效模式，會在啟動驗證時回報 `unsupported webhook.auth_mode`。
+
+程式預設值是 `disabled`，但 Kubernetes base／prod manifests 會以 `WEBHOOK_AUTH_MODE=bearer` 覆寫。`app.env=prod` 時禁止使用 `disabled`。Bearer 模式還需要 `webhook.bearer_token_file` 指向存在且可讀取的檔案，檔案內容必須與 API Server 呼叫 Webhook 時送出的 bearer token 相同。
+
+```yaml
+webhook:
+  auth_mode: "bearer"
+  bearer_token_file: /etc/vault-agent/webhook-auth/token
+```
 
 ### 6.2 Workload authorization
 

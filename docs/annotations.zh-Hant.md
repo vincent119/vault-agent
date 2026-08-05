@@ -2,6 +2,23 @@
 
 本文件描述 Vault-Agent 的注入與同步規格（Pod / Secret 上的 label 與 annotation）。
 
+## 0. 先選擇介接模式
+
+Vault-Agent 提供兩種不同的介接模式。兩者都使用 `inject-vault-agent=true`，但標記的 Kubernetes resource、輸出形式與安全前置條件不同。
+
+| 需求 | Pod Webhook 注入 | Secret 背景同步 |
+| --- | --- | --- |
+| 輸出 | Pod container 環境變數 | Kubernetes `Secret.Data` |
+| label 位置 | `spec.template.metadata.labels` | Secret `metadata.labels` |
+| annotations 位置 | `spec.template.metadata.annotations` | Secret `metadata.annotations` |
+| 觸發時機 | Pod CREATE admission | `sync.interval_seconds` 週期掃描 |
+| Authorization rule | `webhook_rules` | `sync_rules` |
+| Caller authentication | 需要 bearer 或 mTLS | 不經過 Admission Webhook，不需要 |
+| Kubernetes RBAC | 不靠 Secret API 寫入 | 受管 namespace 需要 Secret `get/list/update` |
+| 適合場景 | 應用直接讀取 env | 應用以 volume 或 `envFrom` 使用 Kubernetes Secret |
+
+不要為了 Secret 背景同步，在 Pod template 額外加上 `inject-vault-agent=true` label。這會觸發 Admission Webhook，卻不會幫助 Sync Worker 掃描 Secret。
+
 ## 1. Webhook 過濾（Label）
 
 ### 1.1 Namespace Label（必填）
@@ -125,7 +142,57 @@ spec:
 
 > Sync Worker 仍以 label 進行掃描過濾（見程式碼內 selector：`inject-vault-agent=true`）。
 
-### 3.1 快照與撤銷語意
+### 3.1 Config file 介接範例
+
+下列 Secret 由 Sync Worker 從 Vault 同步。Vault 回傳的 `CONFIG_FILE_CONTENT` 會成為 Kubernetes Secret key：
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: myapp-config
+  namespace: myns
+  labels:
+    inject-vault-agent: "true"
+  annotations:
+    inject-vault-agent.backend: "vault"
+    inject-vault-agent.path: "teams/myapp/config"
+type: Opaque
+```
+
+Deployment 只負責掛載這個 Secret，Pod template 不需要 Vault-Agent label 或 annotations：
+
+```yaml
+spec:
+  template:
+    metadata:
+      labels:
+        app: myapp
+    spec:
+      containers:
+        - name: myapp
+          volumeMounts:
+            - name: config
+              mountPath: /app/config/config.yaml
+              subPath: config.yaml
+              readOnly: true
+      volumes:
+        - name: config
+          secret:
+            secretName: myapp-config
+            items:
+              - key: CONFIG_FILE_CONTENT
+                path: config.yaml
+```
+
+此模式還必須同時滿足：
+
+- `K8S_NAMESPACE` 設為 `myns`。
+- `myns` 內的 RoleBinding 將 Secret `get/list/update` 授予 Vault-Agent ServiceAccount。
+- `sync_rules` 允許 namespace `myns`、backend `vault` 與 path prefix `teams/myapp/config`。
+- Vault 本身的 role/policy 允許 Vault-Agent 讀取該 path。
+
+### 3.2 快照與撤銷語意
 
 受管 Secret 的 `Data` 由 Sync Worker 專屬管理。外部機密 fetch 成功後，回傳的 key-value 完整快照會取代整個 `Secret.Data`，不會與現有資料 merge。
 

@@ -2,6 +2,23 @@
 
 This document describes the labels and annotations used by Vault-Agent for Pod injection and Secret sync.
 
+## 0. Choose an integration mode first
+
+Vault-Agent provides two separate integration modes. Both use `inject-vault-agent=true`, but they place it on different Kubernetes resources and have different outputs and security prerequisites.
+
+| Requirement | Pod webhook injection | Background Secret sync |
+| --- | --- | --- |
+| Output | Pod container environment variables | Kubernetes `Secret.Data` |
+| Label location | `spec.template.metadata.labels` | Secret `metadata.labels` |
+| Annotation location | `spec.template.metadata.annotations` | Secret `metadata.annotations` |
+| Trigger | Pod CREATE admission | Periodic `sync.interval_seconds` scan |
+| Authorization rule | `webhook_rules` | `sync_rules` |
+| Caller authentication | Requires bearer or mTLS | Does not use the admission webhook |
+| Kubernetes RBAC | Does not write through the Secret API | Requires Secret `get/list/update` in the managed namespace |
+| Typical use | The application reads environment variables | The application mounts a Secret volume or uses `envFrom` |
+
+Do not add an `inject-vault-agent=true` label to a Pod template solely for background Secret sync. That label invokes the admission webhook but does not make the Sync Worker scan a Secret.
+
 ## 1. Webhook filtering
 
 ### 1.1 Namespace label (required)
@@ -124,7 +141,57 @@ spec:
 
 The sync worker lists Secrets labeled with `inject-vault-agent=true` and uses the same annotations (backend/path/keys) to fetch and overwrite `Secret.Data`.
 
-### 3.1 Snapshot and revocation semantics
+### 3.1 Config file integration example
+
+The Sync Worker reconciles the following Secret from Vault. A Vault key named `CONFIG_FILE_CONTENT` becomes a Kubernetes Secret key:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: myapp-config
+  namespace: myns
+  labels:
+    inject-vault-agent: "true"
+  annotations:
+    inject-vault-agent.backend: "vault"
+    inject-vault-agent.path: "teams/myapp/config"
+type: Opaque
+```
+
+The Deployment only mounts that Secret. Its Pod template does not need Vault-Agent labels or annotations:
+
+```yaml
+spec:
+  template:
+    metadata:
+      labels:
+        app: myapp
+    spec:
+      containers:
+        - name: myapp
+          volumeMounts:
+            - name: config
+              mountPath: /app/config/config.yaml
+              subPath: config.yaml
+              readOnly: true
+      volumes:
+        - name: config
+          secret:
+            secretName: myapp-config
+            items:
+              - key: CONFIG_FILE_CONTENT
+                path: config.yaml
+```
+
+This mode also requires all of the following:
+
+- Set `K8S_NAMESPACE` to `myns`.
+- Create a RoleBinding in `myns` that grants Secret `get/list/update` to the Vault-Agent ServiceAccount.
+- Add a `sync_rules` entry for namespace `myns`, backend `vault`, and path prefix `teams/myapp/config`.
+- Allow Vault-Agent to read that path through the Vault role and policy.
+
+### 3.2 Snapshot and revocation semantics
 
 The Sync Worker owns all `Data` in a managed Secret. After a successful external fetch, the returned key-value snapshot replaces the complete `Secret.Data` map.
 

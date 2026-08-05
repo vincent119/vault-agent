@@ -18,7 +18,35 @@ kubectl apply -k deployments/kustomize/base
 
 Deployment 透過環境變數注入設定（例如 `APP_ENV`、`APP_PORT`、`K8S_NAMESPACE`），以及透過 `envFrom.secretRef` 讀取敏感設定（例如 Vault/AWS 憑證）。
 
+Base Deployment 將 `K8S_NAMESPACE` 固定為 `vault-agent`，Sync Worker 只會列與更新該 namespace 的 Secret。對應的 RoleBinding 也只在 `vault-agent` namespace 授予 Secret `get`、`list`、`update`。`get` 用於更新衝突後取得最新 ResourceVersion。若 overlay 改變 `K8S_NAMESPACE`，必須同時在目標 namespace 建立對應的 RoleBinding。
+
 敏感資訊（Vault token、AWS credentials、metrics Basic Auth 等）應放在 Secret。非敏感設定可放在 ConfigMap 或 Deployment env。
+
+## Webhook caller authentication 前置條件
+
+Base Deployment 明確設定 `WEBHOOK_AUTH_MODE=bearer`，並把外部提供的 Secret `vault-agent-webhook-auth` 掛載到 `/etc/vault-agent/webhook-auth`。Kustomize 不會產生這個 Secret，也不會產生 bearer token。Secret 必須在 rollout 前存在，而且 data key 必須是 `token`。
+
+先列出 Secret keys，不要輸出 credential value：
+
+```bash
+kubectl get secret vault-agent-webhook-auth \
+  --namespace vault-agent \
+  --output go-template='{{range $key, $value := .data}}{{printf "%s\n" $key}}{{end}}'
+```
+
+若缺少 `token`，從受控檔案建立或更新 Secret。不要把 token literal 放進 shell history、Kustomize literals 或 Git：
+
+```bash
+kubectl create secret generic vault-agent-webhook-auth \
+  --namespace vault-agent \
+  --from-file=token=/secure/path/webhook-bearer-token \
+  --dry-run=client \
+  --output yaml | kubectl apply --filename -
+```
+
+Secret 只讓 Vault-Agent 取得預期 credential。API Server 呼叫 `/mutate` 時也必須送出 `Authorization: Bearer <相同 token>`。Kubernetes 透過 Admission controller 的 `kubeConfigFile` 設定 API Server 對 Webhook 使用的 bearer token 或 client certificate，`MutatingWebhookConfiguration.clientConfig` 本身沒有 bearer token 欄位。請先確認 control plane 平台提供此設定能力，再啟用 bearer 或 mTLS。Managed control plane 若未提供這個能力，單獨建立 Secret 只能讓 Pod 啟動，後續 admission requests 仍會被拒絕。
+
+參考：[Kubernetes Dynamic Admission Control](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/)、[WebhookAdmission Configuration](https://kubernetes.io/docs/reference/config-api/apiserver-webhookadmission.v1/)。
 
 Logger 使用 zlogger v1.1.0 strict `ConfigPatch` contract。未知的 level、format、output、重複 output 或不安全的 `file_name` 會使 Pod 啟動失敗。Prod overlay 使用不含 ANSI 顏色碼的 JSON console。若另行啟用 file output，預設 `log_path` 是 `./logs`，新建目錄與檔案權限為 `0700` 與 `0600`。目前 Deployment 沒有提供 file volume、rotation 或額外 permission 設定。
 
@@ -113,7 +141,7 @@ kubectl apply --dry-run=server -k deployments/kustomize/overlays/prod
 3. 將 client CA 或 bearer token 以 Kubernetes Secret 掛載，禁止提交 credential literal。
 4. Kubernetes deployment 預設使用 `AUTHORIZATION_POLICY_DIR=/app/policy` 載入 ConfigMap 內的多個 policy YAML，並以 `AUTHORIZATION_RELOAD_INTERVAL_SECONDS=30` 定期重載。若改用 `authorization.policy_file`，不得同時設定 `policy_dir`。
 5. `AUTHORIZATION_AUDIT_ENABLED` 與 `AUTHORIZATION_AUDIT_INCLUDE_IDENTITY` 預設皆為 `false`。若啟用 identity audit，必須先確認集中式日誌的存取控制、保存期限與容量，且不得以 pipeline 補入 secret path、keys、RuleID 或 raw error。
-6. 為每個受管 namespace 建立 RoleBinding，只授予 vault-agent 對 Secret 的 `list`、`update`。
+6. 確認 `K8S_NAMESPACE` 與 RoleBinding 位於同一個受管 namespace，並只授予 vault-agent 對 Secret 的 `get`、`list`、`update`。
 7. 驗證 `/mutate` 使用 `443 -> 8443`，probe 與 metrics 使用 operations port `8081`。
 
 授權決策可用下列低基數查詢觀察，不需啟用 audit：

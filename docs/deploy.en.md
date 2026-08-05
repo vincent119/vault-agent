@@ -18,7 +18,35 @@ kubectl apply -k deployments/kustomize/base
 
 The Deployment injects config via env vars (e.g. `APP_ENV`, `APP_PORT`, `K8S_NAMESPACE`) and sensitive values via `envFrom.secretRef`.
 
+The base Deployment pins `K8S_NAMESPACE` to `vault-agent`, so the Sync Worker lists and updates Secrets only in that namespace. The matching RoleBinding grants only Secret `get`, `list`, and `update` in the `vault-agent` namespace. The worker uses `get` to retrieve the latest ResourceVersion after an update conflict. If an overlay changes `K8S_NAMESPACE`, create the matching RoleBinding in the target namespace as well.
+
 Recommendation: keep secrets in Kubernetes Secret (Vault token, AWS creds, metrics basic auth, etc.) and non-sensitive settings in ConfigMap or Deployment env.
+
+## Webhook caller authentication prerequisites
+
+The base Deployment sets `WEBHOOK_AUTH_MODE=bearer` and mounts an externally supplied Secret named `vault-agent-webhook-auth` at `/etc/vault-agent/webhook-auth`. Kustomize does not generate this Secret or its bearer token. The Secret must exist before rollout, and its data key must be named `token`.
+
+List Secret keys without printing credential values:
+
+```bash
+kubectl get secret vault-agent-webhook-auth \
+  --namespace vault-agent \
+  --output go-template='{{range $key, $value := .data}}{{printf "%s\n" $key}}{{end}}'
+```
+
+If `token` is missing, create or update the Secret from a controlled file. Keep token literals out of shell history, Kustomize literals, and Git:
+
+```bash
+kubectl create secret generic vault-agent-webhook-auth \
+  --namespace vault-agent \
+  --from-file=token=/secure/path/webhook-bearer-token \
+  --dry-run=client \
+  --output yaml | kubectl apply --filename -
+```
+
+The Secret gives Vault-Agent the expected credential. The API Server must also send `Authorization: Bearer <the same token>` when calling `/mutate`. Kubernetes configures API Server credentials for admission webhooks through the admission controller `kubeConfigFile`. `MutatingWebhookConfiguration.clientConfig` has no bearer token field. Confirm that the control plane platform exposes this configuration before enabling bearer or mTLS authentication. On a managed control plane without that capability, creating the Secret allows the Pod to start but admission requests are still rejected.
+
+References: [Kubernetes Dynamic Admission Control](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/) and [WebhookAdmission Configuration](https://kubernetes.io/docs/reference/config-api/apiserver-webhookadmission.v1/).
 
 The logger uses the zlogger v1.1 strict `ConfigPatch` contract. Invalid values stop the Pod before external clients, workers, or listeners start. The prod overlay writes JSON logs to the console. File logging needs a separate writable volume and rotation plan because the current Deployment does not provide either one.
 
@@ -77,7 +105,7 @@ The production image is a Chainguard static image, so the lifecycle hook uses na
 1. Run `make policy-validate` before building or deploying an image.
 2. Provide the API Server caller credential through a Kubernetes Secret.
 3. Keep `AUTHORIZATION_POLICY_FILE` and `AUTHORIZATION_POLICY_DIR` mutually exclusive. The manifests use `AUTHORIZATION_POLICY_DIR=/app/policy` and reload every 30 seconds.
-4. Create a namespace-scoped RoleBinding for each managed namespace. Grant only the Secret verbs required by the worker.
+4. Keep `K8S_NAMESPACE` and the RoleBinding in the same managed namespace. Grant only Secret `get`, `list`, and `update` to Vault-Agent.
 5. Confirm webhook traffic uses `443 -> 8443`. Probes and metrics use HTTP port `8081`.
 
 Policy reload publishes a complete validated snapshot. An invalid or empty candidate leaves the last valid generation active. Watch `vault_agent_policy_generation`, `vault_agent_policy_reload_total`, and `vault_agent_policy_last_reload_success_unixtime` across replicas. These generations are process-local counters, so compare convergence trends rather than expecting equal numeric values.

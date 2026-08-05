@@ -46,6 +46,8 @@ Vault-Agent 是一個 Kubernetes 同步控制器，提供：
 - **可觀測性**：`/metrics`、可選 tracing、結構化日誌（zlogger）
 - **外部讀取韌性**：Vault／AWS獨立bulkhead、有界queue、有限retry與in-flight合併
 
+Pod Webhook 注入與 Secret 背景同步是兩種不同的介接方式。前者將機密注入 container env，需要 Pod label、Pod annotations 與 caller authentication；後者更新 Kubernetes `Secret.Data`，需要 Secret label/annotations、`K8S_NAMESPACE`、RoleBinding 與 `sync_rules`。使用 volume 掛載 config file 時應選擇 Secret 背景同步，詳見 [`docs/annotations.zh-Hant.md`](annotations.zh-Hant.md)。
+
 ---
 
 ## 2. 端點
@@ -186,7 +188,7 @@ kubectl apply -k deployments/kustomize/base
 
 ## 11. Webhook 安全邊界
 
-Webhook 機密讀取依序執行 caller authentication、AdmissionReview validation 與 workload authorization。`authorization.enabled` 預設為 `true`，policy 可由單一 `policy_file` 或多檔 `policy_dir` 載入。RBAC 應透過受管 namespace 的 RoleBinding 授予 Secret `list/update`。
+Webhook 機密讀取依序執行 caller authentication、AdmissionReview validation 與 workload authorization。`authorization.enabled` 預設為 `true`，policy 可由單一 `policy_file` 或多檔 `policy_dir` 載入。Sync Worker 的 `K8S_NAMESPACE` 必須對應同一 namespace 的 RoleBinding，並只授予 Secret `get/list/update`。
 
 Delivery security gate 使用獨立的 `vault_agent_admission_security_decisions_total{gate,decision,reason}` 觀測 caller authentication 與 Admission contract。Metric 固定只有 14 組 series，不包含認證模式、principal、token、certificate、Admission UID、namespace 或 request body。Caller authentication 拒絕後不會進入 Admission contract。Contract 拒絕後也不會進入 workload authorization 或外部機密 fetch。
 

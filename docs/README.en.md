@@ -43,6 +43,8 @@ Vault-Agent is a Kubernetes controller that provides:
 - A **background sync worker** to reconcile Kubernetes Secrets from Vault / AWS Secrets Manager
 - Observability via **Prometheus metrics**, optional **OTLP tracing**, and structured logs (zlogger)
 
+Pod webhook injection and background Secret sync are separate integration modes. Webhook injection writes container environment variables and requires Pod labels, Pod annotations, and caller authentication. Secret sync updates Kubernetes `Secret.Data` and requires Secret labels and annotations, `K8S_NAMESPACE`, a RoleBinding, and `sync_rules`. Use Secret sync for configuration files mounted through a volume. See [`docs/annotations.en.md`](annotations.en.md).
+
 ---
 
 ## 2. Endpoints

@@ -51,10 +51,10 @@ metrics:
 
 webhook:
   port: 8443
-  auth_mode: disabled # production 必須改為 mtls 或 bearer
+  auth_mode: disabled # 字串 enum：disabled、bearer、mtls；不可使用 true/false，production 不接受 disabled
   client_ca_file: ""
   allowed_principals: []
-  bearer_token_file: ""
+  bearer_token_file: "" # bearer 模式必須指向可讀取的 token file
 
 operations:
   port: 8081
