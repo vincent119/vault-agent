@@ -69,6 +69,12 @@ var (
 		Name: "vault_agent_authorization_decisions_total",
 		Help: "Total number of workload authorization decisions",
 	}, []string{"surface", "decision", "reason", "backend"})
+
+	// AdmissionSecurityDecisionsTotal 記錄delivery security gate的固定低基數結果。
+	AdmissionSecurityDecisionsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "vault_agent_admission_security_decisions_total",
+		Help: "Total number of admission security gate decisions",
+	}, []string{"gate", "decision", "reason"})
 )
 
 // InitMetrics 預先初始化所有已知 label 組合，確保指標在首次請求前即出現於 /metrics。
@@ -97,6 +103,26 @@ func InitMetrics() {
 				AuthorizationDecisionsTotal.WithLabelValues(surface, pair[0], pair[1], backend).Add(0)
 			}
 		}
+	}
+
+	admissionSecurityTuples := [][3]string{
+		{"caller_authentication", "allow", "authenticated"},
+		{"caller_authentication", "deny", "authentication_failed"},
+		{"caller_authentication", "deny", "not_configured"},
+		{"caller_authentication", "deny", "access_disabled"},
+		{"admission_contract", "allow", "valid"},
+		{"admission_contract", "deny", "decode_failed"},
+		{"admission_contract", "deny", "invalid_type_meta"},
+		{"admission_contract", "deny", "missing_request_fields"},
+		{"admission_contract", "deny", "invalid_resource"},
+		{"admission_contract", "deny", "invalid_kind"},
+		{"admission_contract", "deny", "invalid_operation"},
+		{"admission_contract", "deny", "missing_namespace"},
+		{"admission_contract", "deny", "invalid_object"},
+		{"admission_contract", "deny", "namespace_mismatch"},
+	}
+	for _, tuple := range admissionSecurityTuples {
+		AdmissionSecurityDecisionsTotal.WithLabelValues(tuple[0], tuple[1], tuple[2]).Add(0)
 	}
 }
 

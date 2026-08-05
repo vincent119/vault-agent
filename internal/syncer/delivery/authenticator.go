@@ -9,7 +9,10 @@ import (
 	"strings"
 )
 
-var errAuthenticationFailed = errors.New("caller authentication failed")
+var (
+	errAuthenticationFailed = errors.New("caller authentication failed")
+	errSecretAccessDisabled = errors.New("webhook secret access is disabled")
+)
 
 // CallerIdentity 是已驗證的 Webhook 呼叫端身分。
 type CallerIdentity struct {
@@ -87,5 +90,12 @@ type DisabledAuthenticator struct{}
 
 // Authenticate 永遠拒絕請求。
 func (DisabledAuthenticator) Authenticate(*http.Request) (CallerIdentity, error) {
-	return CallerIdentity{}, errors.New("webhook secret access is disabled")
+	return CallerIdentity{}, errSecretAccessDisabled
+}
+
+func authenticationFailureReason(err error) AdmissionSecurityReason {
+	if errors.Is(err, errSecretAccessDisabled) {
+		return AdmissionSecurityReasonAccessDisabled
+	}
+	return AdmissionSecurityReasonAuthenticationFailed
 }

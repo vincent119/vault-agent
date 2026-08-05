@@ -4,8 +4,6 @@ package delivery
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"net/http"
 
 	"github.com/google/uuid"
@@ -28,13 +26,14 @@ type Mutator interface {
 
 // WebhookHandler 實作 /mutate HTTP endpoint 的請求解析與回應。
 type WebhookHandler struct {
-	mutator       Mutator
-	authenticator RequestAuthenticator
+	mutator          Mutator
+	authenticator    RequestAuthenticator
+	securityRecorder AdmissionSecurityRecorder
 }
 
 // NewWebhookHandler 建立 WebhookHandler。
-func NewWebhookHandler(mutator Mutator, authenticator RequestAuthenticator) *WebhookHandler {
-	return &WebhookHandler{mutator: mutator, authenticator: authenticator}
+func NewWebhookHandler(mutator Mutator, authenticator RequestAuthenticator, securityRecorder AdmissionSecurityRecorder) *WebhookHandler {
+	return &WebhookHandler{mutator: mutator, authenticator: authenticator, securityRecorder: securityRecorder}
 }
 
 // ServeHTTP 實作 http.Handler 介面。
@@ -44,13 +43,25 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.authenticator == nil {
+		recordAdmissionSecurity(r.Context(), h.securityRecorder, AdmissionSecurityObservation{
+			Gate: AdmissionSecurityGateCallerAuthentication, Decision: AdmissionSecurityDecisionDeny,
+			Reason: AdmissionSecurityReasonNotConfigured,
+		})
 		http.Error(w, "caller authentication is not configured", http.StatusServiceUnavailable)
 		return
 	}
 	if _, err := h.authenticator.Authenticate(r); err != nil {
+		recordAdmissionSecurity(r.Context(), h.securityRecorder, AdmissionSecurityObservation{
+			Gate: AdmissionSecurityGateCallerAuthentication, Decision: AdmissionSecurityDecisionDeny,
+			Reason: authenticationFailureReason(err),
+		})
 		http.Error(w, "caller authentication failed", http.StatusUnauthorized)
 		return
 	}
+	recordAdmissionSecurity(r.Context(), h.securityRecorder, AdmissionSecurityObservation{
+		Gate: AdmissionSecurityGateCallerAuthentication, Decision: AdmissionSecurityDecisionAllow,
+		Reason: AdmissionSecurityReasonAuthenticated,
+	})
 
 	requestID := uuid.NewString()
 	w.Header().Set("X-Request-ID", requestID)
@@ -63,15 +74,25 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var review admissionv1.AdmissionReview
 	if err := json.NewDecoder(r.Body).Decode(&review); err != nil {
-		zlogger.WarnContext(ctx, "decode AdmissionReview failed", zlogger.Err(err))
+		recordAdmissionSecurity(ctx, h.securityRecorder, AdmissionSecurityObservation{
+			Gate: AdmissionSecurityGateAdmissionContract, Decision: AdmissionSecurityDecisionDeny,
+			Reason: AdmissionSecurityReasonDecodeFailed,
+		})
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
 	if err := validateAdmissionReview(&review); err != nil {
-		zlogger.WarnContext(ctx, "AdmissionReview contract validation failed", zlogger.Err(err))
+		recordAdmissionSecurity(ctx, h.securityRecorder, AdmissionSecurityObservation{
+			Gate: AdmissionSecurityGateAdmissionContract, Decision: AdmissionSecurityDecisionDeny,
+			Reason: admissionContractFailureReason(err),
+		})
 		http.Error(w, "invalid AdmissionReview", http.StatusBadRequest)
 		return
 	}
+	recordAdmissionSecurity(ctx, h.securityRecorder, AdmissionSecurityObservation{
+		Gate: AdmissionSecurityGateAdmissionContract, Decision: AdmissionSecurityDecisionAllow,
+		Reason: AdmissionSecurityReasonValid,
+	})
 
 	patch, err := h.mutator.Execute(ctx, review.Request)
 	if err != nil {
@@ -96,32 +117,52 @@ func safeMutateErrorFields(err error) []zlogger.Field {
 	return []zlogger.Field{zlogger.String("error.category", application.SafeErrorCategory(err))}
 }
 
+type admissionContractError struct {
+	reason  AdmissionSecurityReason
+	message string
+}
+
+func (e *admissionContractError) Error() string {
+	return e.message
+}
+
+func newAdmissionContractError(reason AdmissionSecurityReason, message string) error {
+	return &admissionContractError{reason: reason, message: message}
+}
+
+func admissionContractFailureReason(err error) AdmissionSecurityReason {
+	if contractErr, ok := err.(*admissionContractError); ok {
+		return contractErr.reason
+	}
+	return AdmissionSecurityReasonInvalidObject
+}
+
 func validateAdmissionReview(review *admissionv1.AdmissionReview) error {
 	if review.APIVersion != "admission.k8s.io/v1" || review.Kind != "AdmissionReview" {
-		return errors.New("invalid apiVersion or kind")
+		return newAdmissionContractError(AdmissionSecurityReasonInvalidTypeMeta, "invalid apiVersion or kind")
 	}
 	req := review.Request
 	if req == nil || req.UID == "" || len(req.Object.Raw) == 0 {
-		return errors.New("request, uid, and object must not be empty")
+		return newAdmissionContractError(AdmissionSecurityReasonMissingRequestFields, "request, uid, and object must not be empty")
 	}
 	if req.Resource.Group != "" || req.Resource.Version != "v1" || req.Resource.Resource != "pods" {
-		return errors.New("resource must be core/v1 pods")
+		return newAdmissionContractError(AdmissionSecurityReasonInvalidResource, "resource must be core/v1 pods")
 	}
 	if req.Kind.Group != "" || req.Kind.Version != "v1" || req.Kind.Kind != "Pod" {
-		return errors.New("kind must be core/v1 Pod")
+		return newAdmissionContractError(AdmissionSecurityReasonInvalidKind, "kind must be core/v1 Pod")
 	}
 	if req.Operation != admissionv1.Create {
-		return errors.New("operation must be CREATE")
+		return newAdmissionContractError(AdmissionSecurityReasonInvalidOperation, "operation must be CREATE")
 	}
 	if req.Namespace == "" {
-		return errors.New("namespace must not be empty")
+		return newAdmissionContractError(AdmissionSecurityReasonMissingNamespace, "namespace must not be empty")
 	}
 	var pod corev1.Pod
 	if err := json.Unmarshal(req.Object.Raw, &pod); err != nil {
-		return fmt.Errorf("invalid pod object: %w", err)
+		return newAdmissionContractError(AdmissionSecurityReasonInvalidObject, "invalid pod object")
 	}
 	if pod.Namespace != "" && pod.Namespace != req.Namespace {
-		return errors.New("request namespace does not match Pod namespace")
+		return newAdmissionContractError(AdmissionSecurityReasonNamespaceMismatch, "request namespace does not match Pod namespace")
 	}
 	return nil
 }

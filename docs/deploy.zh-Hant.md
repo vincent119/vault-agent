@@ -107,6 +107,17 @@ sum by (surface, decision, reason, backend) (
   rate(vault_agent_authorization_decisions_total[5m])
 )
 ```
+
+Caller authentication與Admission contract使用獨立的14-series安全閘門counter：
+
+```promql
+sum by (gate, decision, reason) (
+  rate(vault_agent_admission_security_decisions_total[5m])
+)
+```
+
+`caller_authentication`拒絕增加但`admission_contract`沒有對應流量時，請先檢查control plane credential與Webhook authentication設定。`admission_contract`拒絕增加時，再檢查送入的AdmissionReview契約。監控或log pipeline不得補入principal、token、certificate、Authorization header、Admission UID、namespace、request body或secret metadata。
+
 8. 依上方兩階段程序確認2個ready endpoints，再把failure policy切為`Fail`。
 9. 完成合法與拒絕案例後才啟用 Webhook；平台無法提供 caller credential 時維持 disabled，不得退回匿名模式。
 10. 確認 `/readyz` 啟動時先為 `503`，兩個 listeners 完成後為 `200`，收到 termination signal 後回到 `503`；`/healthz` 在 process 存活期間維持 `200`。

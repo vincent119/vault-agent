@@ -179,3 +179,7 @@ kubectl apply -k deployments/kustomize/base
 ## 11. Webhook 安全邊界
 
 Webhook 機密讀取依序執行 caller authentication、AdmissionReview validation 與選配的 workload authorization。`authorization.enabled` 預設為 `true`；policy 可由單一 `policy_file` 或多檔 `policy_dir` 載入。RBAC 僅應透過受管 namespace 的 RoleBinding 授予 Secret `list/update`。
+
+Delivery security gate使用獨立的`vault_agent_admission_security_decisions_total{gate,decision,reason}`觀測caller authentication與Admission contract。Metric固定只有14組series，不包含認證模式、principal、token、certificate、Admission UID、namespace或request body。Caller authentication拒絕不會進入Admission contract；contract拒絕不會進入workload authorization或外部機密fetch。
+
+此metric與`vault_agent_authorization_decisions_total`責任不同：前者表示request是否通過Webhook delivery安全契約，後者表示已驗證workload是否獲准讀取指定backend resource。
