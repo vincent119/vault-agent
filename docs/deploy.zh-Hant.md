@@ -1,6 +1,6 @@
-# 部署（Kubernetes / Kustomize）— 繁體中文
+# 部署（Kubernetes / Kustomize，繁體中文）
 
-baseline manifests 位於 `deployments/kustomize/base/`：
+基礎 manifests 位於 `deployments/kustomize/base/`：
 
 ```bash
 kubectl apply -k deployments/kustomize/base
@@ -18,35 +18,35 @@ kubectl apply -k deployments/kustomize/base
 
 Deployment 透過環境變數注入設定（例如 `APP_ENV`、`APP_PORT`、`K8S_NAMESPACE`），以及透過 `envFrom.secretRef` 讀取敏感設定（例如 Vault/AWS 憑證）。
 
-> 建議：敏感資訊（Vault token、AWS credentials、metrics basic auth 等）一律放 Secret；非敏感設定放 ConfigMap 或直接在 Deployment env 設定。
+敏感資訊（Vault token、AWS credentials、metrics Basic Auth 等）應放在 Secret。非敏感設定可放在 ConfigMap 或 Deployment env。
 
-Logger使用zlogger v1.1.0 strict `ConfigPatch`契約。未知level／format／output、重複output或不安全`file_name`會讓Pod啟動失敗，不會靜默fallback。Prod overlay使用JSON console，不含ANSI顏色碼；若另行啟用file output，未提供`log_path`時使用`./logs`，新建目錄與檔案預設權限為`0700`與`0600`。目前Deployment未新增file volume、rotation或permission設定。
+Logger 使用 zlogger v1.1.0 strict `ConfigPatch` contract。未知的 level、format、output、重複 output 或不安全的 `file_name` 會使 Pod 啟動失敗。Prod overlay 使用不含 ANSI 顏色碼的 JSON console。若另行啟用 file output，預設 `log_path` 是 `./logs`，新建目錄與檔案權限為 `0700` 與 `0600`。目前 Deployment 沒有提供 file volume、rotation 或額外 permission 設定。
 
-Logger在單一process只Configure一次，並在server shutdown與最後一筆log完成後先Sync再執行cleanup。Logger初始化失敗會在任何Vault／AWS client、worker或HTTP listener建立前停止。
+Logger 在單一 process 只執行一次 `Configure`。Server shutdown 寫完最後一筆 log 後會先執行 `Sync`，再執行 cleanup。初始化失敗會在建立 Vault／AWS client、worker 或 HTTP listener 前停止程式。
 
-Base Deployment明確設定六個`SECRET_FETCH_*`環境變數。預設4秒是單一logical fetch的完整預算，低於Admission webhook的5秒`timeoutSeconds`，保留response encoding與network回傳時間。若overlay調整Webhook timeout，必須同時檢查fetch總預算，避免backend工作超過caller可等待時間。
+Base Deployment 設定六個 `SECRET_FETCH_*` 環境變數。預設的 4 秒是單一 logical fetch 的完整預算，低於 Admission Webhook 的 5 秒 `timeoutSeconds`，保留 response encoding 與 network 回傳時間。Overlay 調整 Webhook timeout 時，也要重新檢查 fetch 總預算。
 
-`MAX_CONCURRENT_REQUESTS=16`與`MAX_QUEUED_REQUESTS=32`會分別套用到Vault及AWS，不是兩個backend共用。Queue滿時新unique fetch會fail fast；相同in-flight讀取的followers不占queue。調高容量前應先觀察backend quota、Pod CPU／memory與下列metrics，不得以Pod annotation讓workload自行覆寫容量。
+`MAX_CONCURRENT_REQUESTS=16` 與 `MAX_QUEUED_REQUESTS=32` 分別套用到 Vault 和 AWS。Queue 滿時，新的 unique fetch 會立即失敗。相同 in-flight 讀取的 followers 不占 queue。調高容量前先檢查 backend quota、Pod CPU、memory 與下列 metrics。Workload 無法透過 Pod annotation 覆寫容量。
 
 ## Vault Kubernetes token輪替
 
-Kubernetes Auth使用Pod既有的projected ServiceAccount token掛載，不需要新增環境變數、volume或RBAC。啟動登入與每次實際重新認證都會重新讀取預設token檔案並建立新的`KubernetesAuth`，因此kubelet輪替檔案內容後，下一次Vault login會使用最新JWT。
+Kubernetes Auth 使用 Pod 既有的 projected ServiceAccount token，不需要新增環境變數、volume 或 RBAC。初次登入與每次實際重新認證都會重新讀取預設 token file，並建立新的 `KubernetesAuth`。Kubelet 輪替檔案後，下一次 Vault login 會使用最新 JWT。
 
-重新認證只在Vault Secret read回傳403時觸發，每個logical fetch最多一次auth recovery與一次驗證重讀。同一token generation的並行403只由單一leader讀檔及登入；其他waiter共用結果。讀檔或登入失敗會fail closed，不會退回舊JWT。此機制沒有背景watcher、主動refresh或自訂token path設定，static Vault token模式不受影響。
+重新認證只在 Vault Secret read 回傳 `403` 時觸發。每個 logical fetch 最多執行一次 auth recovery 與一次驗證重讀。同一 token generation 的並行 `403` 由單一 leader 讀檔及登入，其他 waiters 共用結果。讀檔或登入失敗時維持 fail closed，也不會退回舊 JWT。此機制沒有背景 watcher、主動 refresh 或自訂 token path，static Vault token 模式不受影響。
 
 ## Startup readiness
 
-Process 啟動後，`/readyz` 初始回傳 `503`。Application 先載入並驗證 Webhook TLS certificate/key pair，再依序 bind Webhook 與 operations listeners；兩個 listeners 都成功後才將 `/readyz` 切換為 `200`。若 operations listener bind 失敗，application 會關閉已取得的 Webhook listener並退出，不保留半啟動socket。
+Process 啟動後，`/readyz` 初始回傳 `503`。Application 先載入並驗證 Webhook TLS certificate/key pair，再依序 bind Webhook 與 operations listeners。兩個 listeners 都成功後，`/readyz` 才切換為 `200`。若 operations listener bind 失敗，application 會關閉已取得的 Webhook listener 並退出。
 
-Ready只代表此process已完成TLS key pair準備並取得兩個listeners，不代表已完成真實TLS handshake、AdmissionReview、Vault/AWS存取、Kubernetes API呼叫或Sync Worker首輪同步。外部backend暫時故障不會把所有Webhook replicas移出Service endpoints。
+Ready 代表此 process 已準備好 TLS key pair，並取得兩個 listeners。它不驗證真實 TLS handshake、AdmissionReview、Vault／AWS 存取、Kubernetes API 呼叫或 Sync Worker 首輪同步。外部 backend 暫時故障不會把所有 Webhook replicas 移出 Service endpoints。
 
-啟動排障時先檢查Pod logs中的`load webhook TLS key pair`、`bind webhook listener`或`bind operations listener`錯誤，再檢查certificate/key掛載與8443、8081 ports。不得把certificate、private key、token或完整AdmissionReview寫入排障紀錄。`/healthz`在process存活期間維持`200`；shutdown或server runtime error會讓`/readyz`回到`503`。
+啟動排障時，先檢查 Pod logs 中的 `load webhook TLS key pair`、`bind webhook listener` 或 `bind operations listener` 錯誤，再檢查 certificate/key 掛載與 `8443`、`8081` ports。排障紀錄不得包含 certificate、private key、token 或完整 AdmissionReview。`/healthz` 在 process 存活期間維持 `200`。Shutdown 或 server runtime error 會讓 `/readyz` 回到 `503`。
 
 ## Webhook 高可用與 fail-closed rollout
 
-正式 prod overlay 使用 `failurePolicy: Fail`。只有 namespace opt-in 且 Pod label 為 `inject-vault-agent=true` 的 CREATE 會呼叫 Webhook；非 opt-in Pod 不受本 Webhook failure policy 影響。
+正式 prod overlay 使用 `failurePolicy: Fail`。只有 namespace opt-in 且 Pod label 為 `inject-vault-agent=true` 的 CREATE 會呼叫 Webhook。非 opt-in Pod 不受本 Webhook failure policy 影響。
 
-Deployment 使用 2 replicas 與 RollingUpdate 0/1。PDB `minAvailable: 1` 只保護 voluntary eviction，不保證 node、zone、control plane、TLS 或外部 backend 故障時零中斷。Hostname 使用 `ScheduleAnyway` topology spread；zone 只採 preferred pod anti-affinity，因此拓撲不足時仍可能把兩個 replicas 排在同一 failure domain。
+Deployment 使用 2 replicas 與 RollingUpdate 0/1。PDB `minAvailable: 1` 只保護 voluntary eviction，不保證 node、zone、control plane、TLS 或外部 backend 故障時零中斷。Hostname 使用 `ScheduleAnyway` topology spread。zone 只採 preferred pod anti-affinity，因此拓撲不足時仍可能把兩個 replicas 排在同一 failure domain。
 
 首次遷移必須分兩階段，不得直接從舊版單 replica `Ignore` 跳到正式 prod：
 
@@ -76,7 +76,7 @@ kubectl rollout status deployment/vault-agent -n vault-agent
 
 修復後必須重新完成 Phase 1 驗證，再套用 prod overlay 回復 `Fail`。Rollback 不得停用 caller authentication、workload authorization或放寬 RBAC。
 
-監控至少包含 desired/available replicas、Pod readiness/restarts 與 Service ready endpoints。平台可取得時再加入 API Server admission webhook failure、rejection 與 latency；否則使用 synthetic opt-in admission、Kubernetes events 與 audit data 補足。監控資料不得包含 secret path、keys、token 或完整 AdmissionReview。
+監控至少包含 desired/available replicas、Pod readiness/restarts 與 Service ready endpoints。平台可取得時再加入 API Server admission webhook failure、rejection 與 latency。否則使用 synthetic opt-in admission、Kubernetes events 與 audit data 補足。監控資料不得包含 secret path、keys、token 或完整 AdmissionReview。
 
 ## 優雅終止時間預算
 
@@ -89,7 +89,7 @@ Base Deployment 使用以下固定時間軸：
 
 preStop 使用 Kubernetes 原生 sleep action，不使用 `exec` 或 shell，因為 production container 是 Chainguard static image。5 秒只提供 bounded propagation window，不代表所有 ingress、load balancer 或 CNI 都能保證在期限內完成更新。
 
-Application收到termination signal後會先取消external Secret fetch lifecycle，再關閉HTTP servers並等待背景Worker。Active call、queue wait、retry backoff、Vault re-auth與shared in-flight operation都會收到context cancellation；這不會建立或保留Secret cache。
+Application收到termination signal後會先取消external Secret fetch lifecycle，再關閉HTTP servers並等待背景Worker。Active call、queue wait、retry backoff、Vault re-auth與shared in-flight operation都會收到context cancellation。這不會建立或保留Secret cache。
 
 部署前先驗證本地 Kustomize render：
 
@@ -104,14 +104,14 @@ release 前必須使用目標 cluster 執行 server-side dry-run，確認 cluste
 kubectl apply --dry-run=server -k deployments/kustomize/overlays/prod
 ```
 
-若目標 cluster 拒絕 native sleep 欄位，應回復前一版 manifest 或經審查後只移除 preStop hook並保留 45 秒 termination budget；不得改成 static image 無法執行的 `exec sleep`。
+若目標 cluster 拒絕 native sleep 欄位，應回復前一版 manifest 或經審查後只移除 preStop hook並保留 45 秒 termination budget。不得改成 static image 無法執行的 `exec sleep`。
 
 ## 安全部署順序
 
-1. 先執行 `make policy-validate`，同時驗證 canonical 單檔與 `configs/policies/` 目錄；CI 也會在 image build 前執行相同 gate。
+1. 先執行 `make policy-validate`，同時驗證 canonical 單檔與 `configs/policies/` 目錄。CI 也會在 image build 前執行相同 gate。
 2. 確認 control plane 可為 Admission Webhook 配置 client certificate 或 bearer token。
 3. 將 client CA 或 bearer token 以 Kubernetes Secret 掛載，禁止提交 credential literal。
-4. Kubernetes deployment 預設使用 `AUTHORIZATION_POLICY_DIR=/app/policy` 載入 ConfigMap 內的多個 policy YAML，並以 `AUTHORIZATION_RELOAD_INTERVAL_SECONDS=30` 定期重載；若改用 `authorization.policy_file`，不得同時設定 `policy_dir`。
+4. Kubernetes deployment 預設使用 `AUTHORIZATION_POLICY_DIR=/app/policy` 載入 ConfigMap 內的多個 policy YAML，並以 `AUTHORIZATION_RELOAD_INTERVAL_SECONDS=30` 定期重載。若改用 `authorization.policy_file`，不得同時設定 `policy_dir`。
 5. `AUTHORIZATION_AUDIT_ENABLED` 與 `AUTHORIZATION_AUDIT_INCLUDE_IDENTITY` 預設皆為 `false`。若啟用 identity audit，必須先確認集中式日誌的存取控制、保存期限與容量，且不得以 pipeline 補入 secret path、keys、RuleID 或 raw error。
 6. 為每個受管 namespace 建立 RoleBinding，只授予 vault-agent 對 Secret 的 `list`、`update`。
 7. 驗證 `/mutate` 使用 `443 -> 8443`，probe 與 metrics 使用 operations port `8081`。
@@ -149,18 +149,18 @@ vault_agent_secret_fetch_inflight
 vault_agent_secret_fetch_queue_depth
 ```
 
-`requests_total`只有`vault|aws`與`success|not_found|failed|timeout|canceled|overloaded`共12組series。`shared_total`表示加入既有in-flight operation的caller數；既有`secret_fetch_duration_seconds`包含queue、backoff與shared等待時間。Metric、log與trace不得補入path、keys、Secret value、ARN、Vault URL、credential、raw backend error或flight digest。
+`requests_total`只有`vault|aws`與`success|not_found|failed|timeout|canceled|overloaded`共12組series。`shared_total`表示加入既有in-flight operation的caller數。既有`secret_fetch_duration_seconds`包含queue、backoff與shared等待時間。Metric、log與trace不得補入path、keys、Secret value、ARN、Vault URL、credential、raw backend error或flight digest。
 
 8. 依上方兩階段程序確認2個ready endpoints，再把failure policy切為`Fail`。
-9. 完成合法與拒絕案例後才啟用 Webhook；平台無法提供 caller credential 時維持 disabled，不得退回匿名模式。
-10. 確認 `/readyz` 啟動時先為 `503`，兩個 listeners 完成後為 `200`，收到 termination signal 後回到 `503`；`/healthz` 在 process 存活期間維持 `200`。
+9. 完成合法與拒絕案例後才讓 namespace opt in。平台無法提供 caller credential 時，不要啟用 Webhook，也不要退回匿名模式。
+10. 確認 `/readyz` 啟動時先為 `503`，兩個 listeners 完成後為 `200`，收到 termination signal 後回到 `503`。`/healthz` 在 process 存活期間維持 `200`。
 
 ## Policy hot reload 維運
 
 - ConfigMap 更新後的總收斂時間包含 kubelet propagation delay 與最多一個 reload interval，不保證所有 Pod 同時切換。
-- `vault_agent_policy_generation` 是 Pod 內的計數器；判斷多副本是否健康時，需同時檢查各 Pod 的 reload failure 數量與最後成功時間，不能只比較 generation 數字。
+- `vault_agent_policy_generation` 是 Pod 內的計數器。判斷多副本是否健康時，需同時檢查各 Pod 的 reload failure 數量與最後成功時間，不能只比較 generation 數字。
 - 無效候選、空目錄或更新中的混合來源不會發布，Pod 會保留 last-known-good policy 並維持 ready。若更新目的是撤銷權限，failure 必須立即處理，否則舊權限仍然有效。
 - 撤銷全部權限時部署有效的空規則 policy，不得刪除全部 ConfigMap keys。
-- 緊急停用 hot reload 可將 `AUTHORIZATION_RELOAD_INTERVAL_SECONDS` 設為 `0` 並 rollout；這不會停用 authorization，只會回到 startup-only 載入。
+- 緊急停用 hot reload 可將 `AUTHORIZATION_RELOAD_INTERVAL_SECONDS` 設為 `0` 並 rollout。這不會停用 authorization，只會回到 startup-only 載入。
 
-Rollback 時使用`prod-fail-open`暫時解除admission阻塞，再回復Deployment；不得停用Webhook authentication、authorization或放寬RBAC。
+Rollback 時使用 `prod-fail-open` 暫時解除 admission 阻塞，再回復 Deployment。不得停用 Webhook authentication、authorization 或放寬 RBAC。

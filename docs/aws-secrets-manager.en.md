@@ -1,67 +1,55 @@
-# AWS Secrets Manager Guide & Examples
+# AWS Secrets Manager (English)
 
-This document provides basic AWS CLI commands for operating AWS Secrets Manager, as well as example IAM policies and role attachments needed for Vault Agent to securely access specific secrets.
+Vault-Agent reads a JSON secret through the AWS SDK and returns selected keys or the complete key-value set. The SDK uses its default credential chain, so EKS should provide Pod-scoped credentials through EKS Pod Identity or IAM Roles for Service Accounts (IRSA). Static AWS access keys are not required in the repository or Deployment.
 
-## 1. AWS Secrets Manager Basic Operations
+## Create and inspect a secret
 
-### Creating a Secret
-
-Use the `create-secret` command to store confidential data (e.g., in JSON format) into Secrets Manager:
+The following commands use `ap-southeast-1` and a sample path. Replace both values for your environment.
 
 ```bash
 aws secretsmanager create-secret \
-    --name "devops/project/vault-agent-secret" \
-    --description "Secret for Vault Agent testing" \
-    --secret-string '{"username":"admin","password":"[PASSWORD]"}' \
-    --region ap-southeast-1
-```
+  --name "devops/project/vault-agent-secret" \
+  --description "Vault Agent test secret" \
+  --secret-string '{"username":"admin","password":"[PASSWORD]"}' \
+  --region ap-southeast-1
 
-### Retrieving a Secret
-
-To test retrieving the secret value locally, execute the following command:
-
-```bash
 aws secretsmanager get-secret-value \
-    --secret-id "devops/project/vault-agent-secret" \
-    --region ap-southeast-1
+  --secret-id "devops/project/vault-agent-secret" \
+  --region ap-southeast-1
 ```
 
----
+The second command prints secret material to the terminal. Use it only from an authorized workstation and keep shell history, CI logs, and support records free of the response.
 
-## 2. AWS IAM Permissions Configuration
+## Least-privilege IAM policy
 
-To allow the Vault Agent running inside Kubernetes (EKS) to correctly fetch secrets from AWS Secrets Manager, you must define an IAM Policy with read permissions.
-
-### IAM Policy Example
-
-Create (or attach as an inline policy) the following IAM Policy. Make sure the `Resource` ARNs match your AWS Account ID and the Secret name:
+Vault-Agent calls `secretsmanager:GetSecretValue`. Scope that action to the exact secret ARN pattern needed by this workload.
 
 ```json
 {
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Effect": "Allow",
-            "Action": [
-                "secretsmanager:GetSecretValue",
-                "secretsmanager:DescribeSecret"
-            ],
-            "Resource": "arn:aws:secretsmanager:ap-southeast-1:<aws_account_id>:secret:devops/project/vault-agent-secret-*"
-        }
-    ]
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "secretsmanager:GetSecretValue",
+      "Resource": "arn:aws:secretsmanager:ap-southeast-1:<aws_account_id>:secret:devops/project/vault-agent-secret-*"
+    }
+  ]
 }
 ```
 
-*(Note: Replace `<aws_account_id>` with your actual AWS account ID, and ensure the resource path matches your secret)*
+Attach this policy to one application role. Do not attach it to the EKS node role, because every Pod able to reach node credentials could inherit broader access.
 
-### Attaching the Policy to an IAM Role (IRSA or EKS Node Role)
+## Connect the role to the ServiceAccount
 
-Once the IAM Policy is structured, attach it to the IAM Role assumed by the Vault Agent:
+Choose one EKS mechanism:
 
-```bash
-aws iam attach-role-policy \
-    --role-name <your-eks-pod-or-node-role-name> \
-    --policy-arn arn:aws:iam::<aws_account_id>:policy/<your-policy-name>
-```
+- **EKS Pod Identity** associates the IAM role, Kubernetes namespace, and ServiceAccount through an EKS association. It does not require a ServiceAccount annotation.
+- **IRSA** places the role ARN in the ServiceAccount annotation and restricts the trust policy to the cluster OIDC provider, namespace, and ServiceAccount.
 
-*(Note: For EKS environments, it is highly recommended to use the [IRSA (IAM Roles for Service Accounts)](https://docs.aws.amazon.com/eks/latest/userguide/iam-roles-for-service-accounts.html) mechanism to grant the Pod least-privilege access)*
+The base manifests use ServiceAccount `vault-agent` in namespace `vault-agent`. Keep the AWS role boundary aligned with the workload authorization policy loaded from `/app/policy`. IAM controls access at AWS, while the local policy controls which Kubernetes workload may request each backend and path. Both checks are required for defense in depth.
+
+AWS references:
+
+- [Grant Kubernetes workloads access to AWS](https://docs.aws.amazon.com/eks/latest/userguide/service-accounts.html)
+- [Create an EKS Pod Identity association](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-association.html)
+- [IAM roles for service accounts](https://docs.aws.amazon.com/eks/latest/userguide/iam-roles-for-service-accounts.html)

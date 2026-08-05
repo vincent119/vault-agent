@@ -1,144 +1,255 @@
-# 設定（Config）— 繁體中文
+# Vault-Agent 設定參考
 
-## 讀取優先序
+本文件說明設定來源、服務端點、外部機密後端、讀取韌性、存取控制與 policy lifecycle。可直接使用的範例位於：
 
-Vault-Agent 的設定讀取優先序為：
+- [`configs/config.sample.yaml`](../configs/config.sample.yaml)
+- [`configs/.env.example`](../configs/.env.example)
+- [`configs/policy.sample.yaml`](../configs/policy.sample.yaml)
+- [`configs/policies/`](../configs/policies/)
 
-1. **OS 環境變數**
+## 1. 設定載入方式
+
+### 1.1 讀取優先序
+
+同一欄位出現在多個來源時，優先序如下：
+
+1. OS 環境變數
 2. `configs/config.yaml`
-3. 預設值
+3. 程式預設值
 
-範例請見：
+### 1.2 Listener 與 `app.port`
 
-- `configs/config.sample.yaml`
-- `configs/.env.example`
+Vault-Agent 使用兩個實際 listeners。`app.port` 只保留作為相容性 metadata 與 log 欄位，不會 bind network port。
 
-## 設定欄位
+| 用途 | 設定 | 預設值 | 協定 |
+| --- | --- | --- | --- |
+| Admission Webhook | `webhook.port` | `8443` | HTTPS |
+| 健康檢查、readiness、metrics | `operations.port` | `8081` | HTTP |
+| 相容性 metadata | `app.port` | `8080` | 不建立 listener |
 
-### `app`
+## 2. Application 與 Logging
 
-- `app.name`：服務名稱（用於 telemetry service name）
-- `app.port`：HTTP server port（預設 8080）
-- `app.env`：`dev` / `prod`（影響 log 預設輸出格式）
+### 2.1 `app`
 
-### `log`
+| 欄位 | 說明 |
+| --- | --- |
+| `app.name` | 服務名稱，也是 telemetry service name |
+| `app.env` | 執行環境，例如 `dev` 或 `prod` |
+| `app.port` | 相容性 metadata，目前只寫入 log |
 
-對應 `github.com/vincent119/zlogger` v1.1.0。vault-agent會將已解析的`LogConfig`轉成`ConfigPatch`，再由zlogger正規化並嚴格驗證：
+### 2.2 `log`
 
-- `log.level`：`debug/info/warn/error/fatal`
-- `log.format`：`console/json`
-- `log.outputs`：`[console]`、`["file"]`或混用；至少一項，只接受`console/file`且不得重複
-- `log.log_path`：file output的base directory；未提供時使用`./logs`
-- `log.file_name`：file output的安全leaf name，禁止路徑分隔符、NUL、絕對路徑及Windows drive prefix；空值依日期命名
-- `log.add_caller`：是否顯示 caller
-- `log.add_stacktrace`：是否輸出 stacktrace
-- `log.development`：開發模式
-- `log.color_enabled`：console 顏色
+Vault-Agent 會把 `LogConfig` 轉成 zlogger v1.1.0 `ConfigPatch`，再交由 zlogger 正規化與驗證。
 
-> `app.env=prod` 時會覆寫部分行為（強制 `format=json`、`development=false`、`color_enabled=false`），避免 production console/color/development 設定誤用。
+| 欄位 | 可用值與行為 |
+| --- | --- |
+| `log.level` | `debug`、`info`、`warn`、`error`、`fatal` |
+| `log.format` | `console` 或 `json` |
+| `log.outputs` | `console`、`file` 或兩者並用，至少一項且不得重複 |
+| `log.log_path` | File output 的 base directory，預設 `./logs` |
+| `log.file_name` | 安全的 leaf name，空值時依日期命名 |
+| `log.add_caller` | 是否加入 caller 資訊 |
+| `log.add_stacktrace` | 是否輸出 stacktrace |
+| `log.development` | 是否啟用開發模式 |
+| `log.color_enabled` | 是否啟用 console 顏色 |
 
-未知level／format／output、重複output與不安全`file_name`會讓logger初始化失敗並停止server啟動，不會靜默fallback。明確的bool `false`會被保留。JSON輸出不會包含ANSI顏色控制碼；新建file output目錄與檔案使用zlogger安全預設權限`0700`與`0600`，既有物件權限不會被修改。
+`log.file_name` 不接受路徑分隔符、NUL、絕對路徑或 Windows drive prefix。未知的 level、format、output、重複 output 與不安全的 file name 都會使啟動失敗。
 
-### `vault`
+`app.env=prod` 時會強制套用：
 
-Vault KV v2 設定與認證（二擇一）：
+- `format=json`
+- `development=false`
+- `color_enabled=false`
+
+JSON output 不含 ANSI 顏色碼。新建的 log 目錄使用 `0700`，檔案使用 `0600`，既有物件的權限不會被修改。明確設定的 bool `false` 也會保留。
+
+## 3. 外部機密後端
+
+### 3.1 `vault`
+
+Vault 使用 KV v2。兩種認證模式擇一設定：
+
+| 模式 | 必要欄位 | 適用情境 |
+| --- | --- | --- |
+| 靜態 Token | `vault.address`、`vault.token`、`vault.mount_path` | 本機或測試環境 |
+| Kubernetes Auth | `vault.address`、`vault.auth_k8s_path`、`vault.auth_k8s_role`、`vault.mount_path` | Kubernetes workload |
+
+欄位說明：
 
 - `vault.address`：Vault URL
-- `vault.mount_path`：KV v2 mount（預設 `secret`）
-- **Token（本機/dev）**
-  - `vault.token`
-- **Kubernetes Auth（K8s）**
-  - `vault.auth_k8s_path`：Vault 內 K8s auth mount path（例：`devops-eks`）
-  - `vault.auth_k8s_role`：Vault role（例：`vault-agent`）
+- `vault.mount_path`：KV v2 mount，預設 `secret`
+- `vault.token`：靜態 Vault token
+- `vault.auth_k8s_path`：Vault Kubernetes Auth mount path，例如 `devops-eks`
+- `vault.auth_k8s_role`：Vault role，例如 `vault-agent`
 
-### `aws`
+Kubernetes Auth 初次登入時會讀取 projected ServiceAccount token。Vault Secret read 回傳 `403` 時，程式會協調一次重新認證，重新讀取目前的 token file，再執行一次驗證讀取。
 
-- `aws.region`：AWS region
+### 3.2 `aws`
 
-### `k8s`
+| 欄位 | 說明 |
+| --- | --- |
+| `aws.region` | AWS Secrets Manager 所在 region |
 
-- `k8s.kubeconfig`
-  - 空字串：**只嘗試 In-Cluster Config**（不會預設讀 `~/.kube/config`）
-  - 非空：使用指定 kubeconfig 檔案路徑
-- `k8s.namespace`：限制 Sync Worker 掃描 namespace（空字串表示全部）
+AWS SDK 使用預設 credential chain。EKS 應透過 EKS Pod Identity 或 IRSA 提供 Pod 專屬權限。
 
-### `sync`
+## 4. Kubernetes 與背景同步
 
-- `sync.interval_seconds`：Sync Worker 週期秒數（預設 60）
+### 4.1 `k8s`
 
-### `secret_fetch`
+| 欄位 | 行為 |
+| --- | --- |
+| `k8s.kubeconfig` 為空 | 只嘗試 In-Cluster Config，不會讀取 `~/.kube/config` |
+| `k8s.kubeconfig` 非空 | 使用指定的 kubeconfig 檔案 |
+| `k8s.namespace` 為空 | Sync Worker 掃描目前 RBAC 可見的所有 namespaces |
+| `k8s.namespace` 非空 | Sync Worker 只掃描指定 namespace |
 
-- `secret_fetch.timeout_seconds`：單一 logical fetch 的總預算，預設 `4` 秒；涵蓋 bulkhead queue、retry backoff、Vault Kubernetes re-auth 與所有 attempts
-- `secret_fetch.max_attempts`：一般 adapter 最大嘗試次數，預設 `3`，包含第一次讀取；設為 `1` 時不執行一般 retry
-- `secret_fetch.initial_backoff_milliseconds`：第一次 retry 的 backoff 上限，預設 `100` 毫秒
-- `secret_fetch.max_backoff_milliseconds`：指數退避上限，預設 `800` 毫秒，必須大於等於 initial backoff
-- `secret_fetch.max_concurrent_requests`：每個 backend 的 active operation 上限，預設 `16`
-- `secret_fetch.max_queued_requests`：每個 backend 的排隊上限，預設 `32`；設為 `0` 時 active 滿即 fail fast
+### 4.2 `sync`
 
-對應環境變數為 `SECRET_FETCH_TIMEOUT_SECONDS`、`SECRET_FETCH_MAX_ATTEMPTS`、`SECRET_FETCH_INITIAL_BACKOFF_MILLISECONDS`、`SECRET_FETCH_MAX_BACKOFF_MILLISECONDS`、`SECRET_FETCH_MAX_CONCURRENT_REQUESTS`、`SECRET_FETCH_MAX_QUEUED_REQUESTS`。Timeout、attempts、backoff與concurrency必須大於0；queue不得為負數，否則啟動時設定驗證失敗。
+| 欄位 | 預設值 | 說明 |
+| --- | --- | --- |
+| `sync.interval_seconds` | `60` | Sync Worker 的掃描週期，單位為秒 |
 
-Vault與AWS各自擁有獨立active及queue容量。一個backend飽和不會占用另一個backend的token。相同backend、path與canonical keys只會合併正在進行中的讀取；operation完成後立即移除，不會快取成功值或錯誤，因此後續讀取仍會重新存取外部backend。
+沒有可用的 Kubernetes client 時，Sync Worker 不會啟動，Webhook 與 operations endpoints 仍可運作。
 
-Vault與AWS SDK內層attempt固定為1，由resilient fetcher統一控制一般retry。Vault Kubernetes auth遇到403時最多執行一次收斂後的重新認證與一次Secret驗證讀取，所以一般adapter attempts上限為`max_attempts`，Vault Secret read requests最多為`max_attempts + 1`。只有typed/status-classified暫時性讀取失敗可重試；not found、認證／授權、invalid response與context取消不重試。
+## 5. External Secret Fetch 韌性
 
-### `telemetry`
+`secret_fetch` 控制 Vault 與 AWS 讀取的總時間、retry、active operations 與 queue。限制分別套用到兩個 backends，不共用容量。
 
-- `telemetry.enabled`：開關
-- `telemetry.otlp_endpoint`：空字串 => stdout exporter；非空 => OTLP exporter（依 `otlp_transport` 選 gRPC 或 HTTP）
-- `telemetry.otlp_transport`：`grpc`（預設，port 4317）或 `http`（port 4318）
-- `telemetry.otlp_compression`：`none` 或 `gzip`
-- `telemetry.otlp_headers`：認證等 header，格式 `key1=value1,key2=value2`
-- `telemetry.otlp_basic_auth`：對 OTLP 收集器 Basic 認證，格式 `user:password`（gRPC/HTTP 皆支援）
+| 欄位 | 環境變數 | 預設值 | 說明 |
+| --- | --- | --- | --- |
+| `secret_fetch.timeout_seconds` | `SECRET_FETCH_TIMEOUT_SECONDS` | `4` | 單一 logical fetch 的完整時間預算 |
+| `secret_fetch.max_attempts` | `SECRET_FETCH_MAX_ATTEMPTS` | `3` | 一般 adapter attempts，包含第一次讀取 |
+| `secret_fetch.initial_backoff_milliseconds` | `SECRET_FETCH_INITIAL_BACKOFF_MILLISECONDS` | `100` | 第一次 retry 的 backoff 上限 |
+| `secret_fetch.max_backoff_milliseconds` | `SECRET_FETCH_MAX_BACKOFF_MILLISECONDS` | `800` | 指數退避上限 |
+| `secret_fetch.max_concurrent_requests` | `SECRET_FETCH_MAX_CONCURRENT_REQUESTS` | `16` | 每個 backend 的 active operation 上限 |
+| `secret_fetch.max_queued_requests` | `SECRET_FETCH_MAX_QUEUED_REQUESTS` | `32` | 每個 backend 的 queue 上限，設為 `0` 時 active 滿即拒絕 |
 
-### `metrics`
+完整 timeout 包含 queue wait、retry backoff、Vault Kubernetes reauthentication 與所有 attempts。Timeout、attempts、backoff 與 concurrency 必須大於 `0`，queue 不得小於 `0`，且 max backoff 不得小於 initial backoff。
 
-- `metrics.enabled`：開關
-- `metrics.basic_auth`：非空時為 `user:password`，對 `/metrics` 啟用 HTTP Basic Auth
+### 5.1 Retry 與共享讀取
 
-### `tls`
+- Vault 與 AWS SDK 的內層 attempt 固定為 `1`，一般 retry 由 resilient fetcher 控制。
+- 只有已分類的暫時性讀取錯誤可以重試。
+- Not found、認證或授權失敗、invalid response 與 context cancellation 都不重試。
+- 相同 backend、path 與 canonical keys 只共享正在執行的 operation。
+- Operation 完成後立即移除，不快取成功值或錯誤。
+- Vault Kubernetes Auth 的 `403` recovery 最多增加一次 Secret verification read，因此 Vault Secret read requests 上限為 `max_attempts + 1`。
 
-若要對外提供 HTTPS webhook：
+## 6. Webhook 安全設定
 
-- `tls.cert_file`
-- `tls.key_file`
+外部機密讀取的 Webhook 路徑依序執行 caller authentication、AdmissionReview contract validation 與 workload authorization。
 
-### Webhook 認證與 workload 授權
+### 6.1 TLS 與 caller authentication
 
-- `webhook.port`：Webhook listener，預設 `8443`
-- `webhook.auth_mode`：`mtls`、`bearer` 或 `disabled`；production 不允許 `disabled`
-- `webhook.client_ca_file`、`webhook.allowed_principals`：mTLS client 驗證設定
-- `webhook.bearer_token_file`：bearer token 檔案，不接受 token literal
-- `operations.port`：health、readiness、metrics listener，預設 `8081`
-- `authorization.enabled`：是否強制 workload policy，預設 `true`
-- `authorization.policy_file`：單一 policy YAML
-- `authorization.policy_dir`：多檔 policy 目錄，與 `policy_file` 二擇一
-- `authorization.reload_interval_seconds`：policy 重載輪詢秒數，預設 `30`；設為 `0` 時停用 hot reload，僅在啟動時載入；負數會使設定驗證失敗
-- `authorization.audit.enabled`：是否輸出結構化授權決策 audit，預設 `false`
-- `authorization.audit.include_identity`：是否在 audit 加入 namespace 與可用的 ServiceAccount，預設 `false`；只能在 audit 啟用時設為 `true`
+| 欄位 | 說明 |
+| --- | --- |
+| `tls.cert_file` | Webhook TLS certificate |
+| `tls.key_file` | Webhook TLS private key |
+| `webhook.auth_mode` | `mtls`、`bearer` 或 `disabled`，production 不接受 `disabled` |
+| `webhook.client_ca_file` | mTLS client CA 檔案 |
+| `webhook.allowed_principals` | mTLS 允許的 caller principals |
+| `webhook.bearer_token_file` | Bearer token 檔案，不接受 token literal |
 
-授權結果固定記錄於 `vault_agent_authorization_decisions_total{surface,decision,reason,backend}`。固定 taxonomy 只會建立 24 組 series：兩個 surface、四組合法 decision/reason、三個正規化 backend。Metrics 不包含 namespace、ServiceAccount、path、keys、RuleID、resource name、UID 或 error text。
+### 6.2 Workload authorization
 
-Audit 啟用但未啟用 identity 時，只輸出 `surface`、`decision`、`reason`、`backend`。啟用 identity 後，Webhook 可增加 namespace 與 ServiceAccount，Sync 只增加 namespace。任何模式都不輸出 secret path、keys、RuleID、policy fingerprint、credential 或 raw backend error。Identity audit 會增加日誌量與個資／租戶識別資料，部署環境必須另外設定 retention 與最小讀取權限。
+| 欄位 | 預設值 | 說明 |
+| --- | --- | --- |
+| `authorization.enabled` | `true` | 是否強制執行 workload policy |
+| `authorization.policy_file` | 空字串 | 單一 policy YAML |
+| `authorization.policy_dir` | 空字串 | 多個 policy YAML 所在目錄 |
+| `authorization.reload_interval_seconds` | `30` | Policy 輪詢秒數，`0` 表示只在啟動時載入 |
+| `authorization.audit.enabled` | `false` | 是否輸出結構化授權 audit log |
+| `authorization.audit.include_identity` | `false` | 是否加入 namespace 與可取得的 ServiceAccount |
 
-Kubernetes deployment 預設將 policy ConfigMap 唯讀掛載至 `/app/policy`，並以 `AUTHORIZATION_POLICY_DIR=/app/policy` 啟用多檔載入。ConfigMap 中每個 `.yaml` 或 `.yml` key 會成為目錄內的獨立 policy 檔案。掛載使用目錄而非 `subPath`，讓 kubelet 能更新 projected volume。
+`policy_file` 與 `policy_dir` 必須二擇一。Kubernetes manifests 預設將 ConfigMap 掛載到 `/app/policy`，並設定 `AUTHORIZATION_POLICY_DIR=/app/policy`。目錄中的每個 `.yaml` 或 `.yml` 都會被視為獨立 policy 檔案。
 
-啟用 hot reload 時，每個 Pod 會獨立輪詢並完整驗證候選內容，確認來源 generation 在讀取期間沒有改變後才原子切換。Webhook 與 sync worker 共用同一份程序內 generation；多 Pod 之間仍可能因 Kubernetes ConfigMap propagation 與輪詢時間不同而短暫使用不同 generation，總生效時間不等同於 `reload_interval_seconds`。
+`authorization.enabled=true` 時，至少要提供一個 policy source。兩個來源都為空，或同時設定兩個來源，都會使啟動驗證失敗。
 
-重載內容無效、來源正在切換、目錄沒有 YAML 或讀取失敗時，Pod 會保留 last-known-good policy，readiness 不會因此失敗。這可避免格式錯誤造成服務中斷，但也表示無效的撤銷更新不會生效，因此部署前必須先執行 policy validation，並監控：
+停用 workload authorization 只會略過 namespace、ServiceAccount、backend、path 與 keys policy。Caller authentication、AdmissionReview validation、Vault 或 AWS backend policy，以及 Kubernetes RBAC 都不會因此停用。
 
-- `vault_agent_policy_generation`：該 Pod 的程序內 generation，不能作為跨 Pod policy identity
-- `vault_agent_policy_reload_total{result="success|unchanged|failure"}`：固定結果分類的重載次數
-- `vault_agent_policy_last_reload_success_unixtime`：最近成功發布 policy 的時間
+## 7. Policy 載入與重載
 
-若要撤銷全部權限，必須部署保留 `version: v1` 且 `webhook_rules`、`sync_rules` 都是空集合的有效 YAML。刪除全部 policy 檔案形成空目錄屬於重載失敗，會繼續使用 last-known-good policy。
+### 7.1 發布規則
 
-部署前可使用同一個 binary 驗證單檔或整個目錄，不會載入 application config 或初始化外部 client：
+每個 Pod 會獨立讀取並驗證完整候選內容。來源在讀取期間保持一致，且所有規則都有效時，才會原子發布新的程序內 generation。Webhook 與 Sync Worker 共用該 generation。
+
+以下情況會保留 last-known-good policy，readiness 也不會改變：
+
+- YAML 或規則語意無效
+- 來源正在切換
+- Policy 目錄沒有 YAML 檔案
+- 檔案讀取失敗
+
+多個 Pods 可能因 ConfigMap propagation 與 polling 時間不同，短暫使用不同 generations。`reload_interval_seconds` 只代表 polling 間隔，不等於整個 Deployment 的最大收斂時間。
+
+### 7.2 全部撤銷
+
+撤銷全部權限時，部署一份有效的空規則 policy：
+
+```yaml
+version: v1
+webhook_rules: []
+sync_rules: []
+```
+
+刪除所有 policy 檔案會形成空目錄。系統會把它視為 reload failure，並繼續使用 last-known-good policy，因此不能用刪除檔案完成撤銷。
+
+### 7.3 Policy metrics
+
+| Metric | 用途 |
+| --- | --- |
+| `vault_agent_authorization_enforcement_enabled` | 目前是否強制執行 authorization |
+| `vault_agent_policy_generation` | 該 Pod 成功發布的程序內 generation |
+| `vault_agent_policy_reload_total{result="success|unchanged|failure"}` | Policy reload 結果 |
+| `vault_agent_policy_last_reload_success_unixtime` | 最近成功發布 policy 的 Unix time |
+
+`vault_agent_policy_generation` 不是跨 Pod policy identity。判斷 replicas 是否收斂時，應同時檢查 reload failure 與最近成功時間。
+
+## 8. Metrics、Tracing 與 Audit
+
+### 8.1 `metrics`
+
+| 欄位 | 說明 |
+| --- | --- |
+| `metrics.enabled` | 是否提供 `/metrics` |
+| `metrics.basic_auth` | `user:password`，非空時啟用 HTTP Basic Auth |
+
+授權決策記錄於 `vault_agent_authorization_decisions_total{surface,decision,reason,backend}`。固定 taxonomy 共有 24 組 series，不包含 namespace、ServiceAccount、path、keys、RuleID、resource name、UID 或 error text。
+
+### 8.2 `telemetry`
+
+| 欄位 | 說明 |
+| --- | --- |
+| `telemetry.enabled` | Tracing 開關 |
+| `telemetry.otlp_endpoint` | 空字串使用 stdout exporter，非空則使用 OTLP exporter |
+| `telemetry.otlp_transport` | `grpc` 或 `http`，預設 `grpc` |
+| `telemetry.otlp_compression` | `none` 或 `gzip` |
+| `telemetry.otlp_headers` | 逗號分隔的 `key=value` headers |
+| `telemetry.otlp_basic_auth` | OTLP Basic Auth，格式為 `user:password` |
+
+gRPC 通常使用 port `4317`，HTTP 通常使用 port `4318`。兩種 transports 都支援 OTLP Basic Auth。
+
+### 8.3 Authorization audit
+
+Audit 啟用且 `include_identity=false` 時，只輸出 `surface`、`decision`、`reason` 與 `backend`。開啟 identity 後，Webhook 可增加 namespace 與 ServiceAccount，Sync 只增加 namespace。
+
+任何模式都不輸出 secret path、keys、RuleID、policy fingerprint、credential 或 raw backend error。啟用 identity audit 前，應先設定集中式日誌的 retention、容量與最小讀取權限。
+
+## 9. 部署前驗證
+
+使用同一個 Vault-Agent binary 驗證單檔或整個目錄：
 
 ```bash
 vault-agent policy validate --file configs/policy.sample.yaml
 vault-agent policy validate --dir configs/policies
 ```
 
-成功時 exit code 為 `0`；policy 格式或語意錯誤為 `1`；command 或 flags 使用錯誤為 `2`。錯誤只包含檔名、規則位置、rule ID 與錯誤類型，不會輸出 path prefixes、templates、keys 或完整 YAML。
+此指令不會載入 application config，也不會初始化 Vault、AWS 或 Kubernetes clients。
 
-停用 authorization 只會略過 namespace、ServiceAccount 與 path policy；caller authentication、AdmissionReview validation 與 RBAC 不會停用。範例見 `configs/policy.sample.yaml` 與 `configs/policies/`。
+| Exit code | 意義 |
+| --- | --- |
+| `0` | Policy 有效 |
+| `1` | Policy 格式或語意錯誤 |
+| `2` | Command 或 flags 使用錯誤 |
+
+錯誤只包含檔名、規則位置、rule ID 與錯誤類型，不會輸出 path prefixes、templates、keys 或完整 YAML。

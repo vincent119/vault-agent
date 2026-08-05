@@ -68,7 +68,15 @@ flowchart TB
         L --> M[FetchSecret path, keys]
         M --> N[client.KVv2 mountPath.Get path]
         N --> O[Vault API GET<br/>/v1/mount/data/path]
-        O --> P{keys empty?}
+        O --> T{403 with<br/>Kubernetes auth?}
+        T -->|No| P{keys empty?}
+        T -->|Yes| U{Leader already active<br/>for this generation?}
+        U -->|Yes| V[Wait for shared result]
+        U -->|No| W[Reread current SA JWT<br/>create new KubernetesAuth]
+        W --> X[Vault login<br/>SetToken · generation + 1]
+        X --> V
+        V --> Y[One verification read]
+        Y --> P
         P -->|Yes| Q[Return all key-values]
         P -->|No| R[Return only specified keys]
         Q --> S[map string string]
@@ -93,10 +101,12 @@ flowchart TB
 | 2    | `NewVaultClientWithK8sAuth(ctx, address, mountPath, authPath, role)`                                      |
 | 3    | SDK reads ServiceAccount JWT from the Pod (default `/var/run/secrets/kubernetes.io/serviceaccount/token`) |
 | 4    | Call Vault `POST auth/{authPath}/login` with `role` and `jwt`                                             |
-| 5    | Vault uses that auth backend's `token_reviewer_jwt` to call Kubernetes TokenReview API                    |
+| 5    | Vault calls the Kubernetes TokenReview API using the reviewer strategy configured for that auth mount     |
 | 6    | On success, Vault issues `ClientToken` according to the role's policies                                   |
-| 7    | vault-agent calls `SetToken(ClientToken)`; from then on, same as token auth                               |
+| 7    | vault-agent calls `SetToken(ClientToken)`, then continues with the token auth flow                      |
 | 8    | `FetchSecret(ctx, path, keys)` uses this token to call KV v2 API and return values                        |
+| 9    | A `403` starts one leader per token generation. It rereads the JWT, creates a new authenticator, and logs in |
+| 10   | Each logical fetch allows one authentication recovery and one verification read. Waiters share the result   |
 
 ### 2.4 Sequence (K8s Auth)
 
@@ -113,8 +123,17 @@ sequenceDiagram
     Note over Agent: SetToken(client_token)
 
     Agent->>Vault: GET /v1/org/data/uat/xxx
+    Vault-->>Agent: 403
+    Note over Agent: One leader rereads the current SA JWT<br/>and creates a new KubernetesAuth
+    Agent->>Vault: POST auth/uat-eks/login<br/>{ role, latest jwt }
+    Vault->>K8s: TokenReview(latest jwt)
+    K8s-->>Vault: { uid, ... }
+    Vault-->>Agent: { auth: { new_client_token } }
+    Agent->>Vault: GET /v1/org/data/uat/xxx<br/>one verification read
     Vault-->>Agent: { data: { data: { key: "val" } } }
 ```
+
+Reauthentication does not read the ServiceAccount token for every secret request and does not use a background watcher. Initial login and the coordinated recovery after a `403` are the two paths that create a new authenticator. Static token mode does not use this recovery.
 
 ---
 
@@ -122,7 +141,7 @@ sequenceDiagram
 
 | Auth method | Config fields                                                                     | Notes                                                                                               |
 | ----------- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| Token       | `vault.address`, `vault.token`, `vault.mount_path`                                | Static token; suitable for local or test                                                            |
-| Kubernetes  | `vault.address`, `vault.auth_k8s_path`, `vault.auth_k8s_role`, `vault.mount_path` | Recommended for production; Vault must be set up per [Vault Server Setup](vault-server-setup.en.md) |
+| Token       | `vault.address`, `vault.token`, `vault.mount_path`                                | Static token for local or test use                                                                    |
+| Kubernetes  | `vault.address`, `vault.auth_k8s_path`, `vault.auth_k8s_role`, `vault.mount_path` | Recommended for production. Complete [Vault Server Setup](vault-server-setup.en.md) first              |
 
 Vault must have Kubernetes auth enabled, policies written, and a role bound to the service account/namespace before vault-agent's Kubernetes auth can succeed.

@@ -1,6 +1,6 @@
 # Vault-Agent Docs (English)
 
-This is the formal documentation entrypoint for Vault-Agent.
+Start here for Vault-Agent setup and operations.
 For Traditional Chinese, see [`docs/README.zh-Hant.md`](README.zh-Hant.md).
 
 ## Table of Contents
@@ -52,6 +52,7 @@ Vault-Agent is a Kubernetes controller that provides:
   - Returns JSON Patch (may be empty `[]`)
   - Adds `X-Request-ID` header and injects request_id into context for log correlation
 - **`GET /healthz`**: health probe (200 = OK)
+- **`GET /readyz`**: readiness probe (`503` during startup and shutdown, `200` after both listeners bind)
 - **`GET /metrics`**: Prometheus metrics (toggleable, optional Basic Auth)
 
 ---
@@ -76,7 +77,7 @@ The webhook only processes Pods matched by `objectSelector` (see `deployments/ku
 
 ## 4. Background Sync (Sync Worker)
 
-When Vault-Agent can connect to Kubernetes (in-cluster, or `k8s.kubeconfig` is provided), it will:
+When Vault-Agent can connect to Kubernetes, either in-cluster or through `k8s.kubeconfig`, it will:
 
 - periodically list Secrets labeled with `inject-vault-agent=true`
 - parse backend/path/keys from Secret annotations
@@ -97,9 +98,11 @@ Key points:
 - **`k8s.kubeconfig`**:
   - empty: in-cluster only (**no implicit `~/.kube/config`**)
   - non-empty: use the given kubeconfig path
-- **`log`** maps to `zlogger.Config`
+- **`log`** is converted to the zlogger v1.1.0 `ConfigPatch` contract. Invalid levels, formats, outputs, or file names stop startup
 - **`metrics.enabled`** and `metrics.basic_auth` control `/metrics`
 - **`telemetry.enabled`** and `telemetry.otlp_endpoint` control tracing
+- **`authorization`** controls workload policy, file or directory loading, hot reload, and optional audit fields
+- **`secret_fetch`** sets one total timeout and separate Vault/AWS concurrency and queue limits
 
 ---
 
@@ -111,6 +114,8 @@ Choose one of:
 2. **Kubernetes auth** (in cluster):
    - `vault.auth_k8s_path` (e.g. `im-devops-eks`)
    - `vault.auth_k8s_role` (e.g. `vault-agent`)
+
+Kubernetes authentication reads the current projected ServiceAccount token for the initial login and for each real re-authentication. A Vault Secret read that returns `403` can trigger one re-authentication and one verification read. Concurrent `403` responses from the same token generation share that login result.
 
 ---
 
@@ -126,7 +131,7 @@ Choose one of:
 - tracer initializes only when `telemetry.enabled: true`
 - `telemetry.otlp_endpoint`:
   - empty: stdout exporter
-  - non-empty: OTLP gRPC exporter
+  - non-empty: OTLP over gRPC or HTTP, selected by `telemetry.otlp_transport`
 
 ---
 
@@ -139,11 +144,13 @@ golangci-lint config verify -c .golangci.yml
 make lint
 ```
 
-Lint uses the official binary version pinned by `.golangci-lint-version` and the repository-owned `.golangci.yml`. Install that version by following the [official installation guide](https://golangci-lint.run/docs/welcome/install/local/); the Makefile rejects a mismatched binary before analysis.
+Lint uses the official binary version pinned by `.golangci-lint-version` and the repository-owned `.golangci.yml`. Install that version by following the [official installation guide](https://golangci-lint.run/docs/welcome/install/local/). The Makefile rejects a mismatched binary before analysis.
 
 If `go list ./...` succeeds but lint cannot load packages in a restricted environment, point `GOCACHE` and `GOLANGCI_LINT_CACHE` to cache directories writable by that environment. Do not run `go mod tidy` without evidence of a module error.
 
-To enable the sync worker locally, provide `k8s.kubeconfig`; otherwise only HTTP endpoints will run.
+To enable the sync worker locally, provide `k8s.kubeconfig`. Without it, only HTTP endpoints will run.
+
+The test suite includes race tests. Run coverage with `make cover` or write a profile with `make cover-html`. The `main` branch measured 85.16% statement coverage on 2026-08-05. Treat that number as a dated baseline rather than a permanent badge.
 
 ---
 
@@ -159,7 +166,7 @@ Notes:
 
 - final webhook state uses `failurePolicy: Fail` only for Pods labeled `inject-vault-agent=true`
 - the Deployment uses two replicas, RollingUpdate 0/1, PDB 1, and best-effort topology distribution
-- initial migration and emergency rollback use `overlays/prod-fail-open`; return to the prod overlay after recovery
+- initial migration and emergency rollback use `overlays/prod-fail-open`. Return to the prod overlay after recovery
 - `objectSelector` filters Pods by `inject-vault-agent=true`
 - runs as non-root by default (UID/GID 10000)
 
@@ -168,3 +175,11 @@ Notes:
 ## 10. Docker
 
 Multi-stage build with pinned Chainguard image digests. See `Dockerfile`.
+
+## 11. Secret access boundary
+
+Webhook requests pass through caller authentication, AdmissionReview validation, and workload authorization before any Vault or AWS call. Authorization is enabled by default. Policies can come from one YAML file or a directory mounted at `/app/policy`.
+
+Delivery failures and workload authorization use different metrics. `vault_agent_admission_security_decisions_total` records authentication and contract results with 14 fixed series. `vault_agent_authorization_decisions_total` records the policy decision. Neither metric includes a secret path, key, token, certificate, Admission UID, or request body.
+
+Vault and AWS have separate active and queue limits. Identical in-flight reads share one backend operation, but completed values and errors are never cached.

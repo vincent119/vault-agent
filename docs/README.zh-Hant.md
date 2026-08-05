@@ -1,6 +1,6 @@
 # Vault-Agent 文件（繁體中文）
 
-本文件為 Vault-Agent 的正式說明入口（繁中與英文分檔）。
+從這裡開始設定與維運 Vault-Agent。
 若你要英文版，請見 [`docs/README.en.md`](README.en.md)。
 
 ## 目錄
@@ -32,7 +32,7 @@
 - 可觀測性：[`docs/observability.zh-Hant.md`](observability.zh-Hant.md)
 - 部署：[`docs/deploy.zh-Hant.md`](deploy.zh-Hant.md)
 - Vault Server 設定（K8s Auth/Policy/Role）：[`docs/vault-server-setup.zh-Hant.md`](vault-server-setup.zh-Hant.md)
-- AWS Secrets Manager：[`docs/aws-secrets-manager.zh-Hant.md`](aws-secrets-manager.zh-Hant.md)
+- AWS Secrets Manager：[`docs/aws-secrets-manager.zh-hant.md`](aws-secrets-manager.zh-hant.md)
 - **架構圖與流程圖**（Vault 認證與取值）：[`docs/architecture-diagrams.zh-Hant.md`](architecture-diagrams.zh-Hant.md)
 
 ---
@@ -55,6 +55,7 @@ Vault-Agent 是一個 Kubernetes 同步控制器，提供：
   - 回傳 JSON Patch（可能為空 `[]`）
   - 會回寫 `X-Request-ID`，並把 request_id 注入到 request context，用於串接日誌
 - **`GET /healthz`**：健康檢查（200 = OK）
+- **`GET /readyz`**：就緒檢查。啟動與關機期間回傳 `503`，兩個 listeners bind 完成後回傳 `200`
 - **`GET /metrics`**：Prometheus metrics（可開關、可選 Basic Auth）
 
 ---
@@ -86,7 +87,7 @@ Webhook 只會處理符合 `objectSelector` 的 Pod（見 `deployments/kustomize
 - 從對應 backend 拉取資料並覆寫 `Secret.Data`
 - 僅在有差異時才 Update（避免不必要的 API 呼叫）
 
-> 若你只需要 webhook，可不提供 K8s 連線設定，Sync Worker 會自動停用。
+只需要 Webhook 時可以不提供 K8s 連線設定，Sync Worker 會自動停用。
 
 ---
 
@@ -98,7 +99,7 @@ Webhook 只會處理符合 `objectSelector` 的 Pod（見 `deployments/kustomize
 ### 5.1 重要設定摘要
 
 - **`app`**：服務名稱、port、env
-- **`log`**：由adapter轉成zlogger v1.1.0 `ConfigPatch`，使用strict validation與明確cleanup
+- **`log`**：轉成 zlogger v1.1.0 `ConfigPatch`。無效 level、format、output 或 file name 會中止啟動
 - **`vault`**：Vault 地址、KV v2 mount、Token 或 K8s Auth（二擇一）
 - **`aws`**：region
 - **`k8s.kubeconfig`**：
@@ -106,7 +107,8 @@ Webhook 只會處理符合 `objectSelector` 的 Pod（見 `deployments/kustomize
   - **非空**：使用指定 kubeconfig 路徑
 - **`telemetry.enabled`**：tracing 開關
 - **`metrics.enabled`** / **`metrics.basic_auth`**：metrics 開關與 Basic Auth
-- **`secret_fetch`**：單一總逾時、最大attempts、backoff及每個backend的active／queue容量
+- **`authorization`**：workload policy、單檔或目錄來源、hot reload 與選配 audit
+- **`secret_fetch`**：單一總逾時、最大 attempts、backoff，以及每個 backend 的 active／queue 容量
 
 ---
 
@@ -119,7 +121,7 @@ Vault 支援兩種方式（二擇一）：
    - `vault.auth_k8s_path`：Vault 內 K8s auth mount path（例如 `im-devops-eks`）
    - `vault.auth_k8s_role`：Vault role（例如 `vault-agent`）
 
-Kubernetes Auth啟動登入與後續重新認證都會在該次登入前讀取目前的projected ServiceAccount token，並建立新的`KubernetesAuth`。Secret read回傳403時才會觸發一次重新認證；同一token generation的並行403由單一leader讀取token及登入，其他請求共用結果。系統不使用背景watcher、不提供自訂token path，也不會在讀取或登入失敗時退回舊JWT。靜態Vault token模式不會讀取ServiceAccount token。
+Kubernetes Auth 在初次登入及每次實際重新認證前，都會讀取目前的 projected ServiceAccount token。Vault Secret read 回傳 `403` 時，單一 logical fetch 最多重新認證一次並驗證重讀一次。同一 token generation 的並行 `403` 共用一個登入結果。程式不使用背景 watcher，也不會在讀檔或登入失敗後退回舊 JWT。
 
 ---
 
@@ -135,7 +137,7 @@ Kubernetes Auth啟動登入與後續重新認證都會在該次登入前讀取�
 - `telemetry.enabled: true` 才初始化 tracer
 - `telemetry.otlp_endpoint`：
   - 空字串：stdout exporter（開發用）
-  - 非空：OTLP gRPC exporter
+  - 非空：依 `telemetry.otlp_transport` 使用 OTLP gRPC 或 HTTP exporter
 
 ---
 
@@ -150,11 +152,13 @@ golangci-lint config verify -c .golangci.yml
 make lint
 ```
 
-Lint使用`.golangci-lint-version`固定的官方binary與repository內`.golangci.yml`。請依[官方安裝文件](https://golangci-lint.run/docs/welcome/install/local/)安裝指定版本；Makefile會在分析前拒絕版本不符的binary。
+Lint 使用 `.golangci-lint-version` 固定官方 binary 版本，並讀取 repository 內的 `.golangci.yml`。請依[官方安裝文件](https://golangci-lint.run/docs/welcome/install/local/)安裝指定版本。Makefile 會在分析前拒絕版本不符的 binary。
 
 若`go list ./...`成功但lint在受限環境無法載入packages，請確認`GOCACHE`與`GOLANGCI_LINT_CACHE`指向該環境可寫入的cache目錄。不要在沒有module錯誤證據時執行`go mod tidy`。
 
-> 若要在本機跑 Sync Worker，請提供 `k8s.kubeconfig`；否則只會啟動 HTTP endpoints。
+測試預設包含 race detector。使用 `make cover` 查看 package coverage，或用 `make cover-html` 產生 profile。`main` 在 2026-08-05 的 statement coverage 為 85.16%，這是有日期的基準值，不是固定 badge。
+
+> 若要在本機跑 Sync Worker，請提供 `k8s.kubeconfig`。否則只會啟動 HTTP endpoints。
 
 ---
 
@@ -182,10 +186,10 @@ kubectl apply -k deployments/kustomize/base
 
 ## 11. Webhook 安全邊界
 
-Webhook 機密讀取依序執行 caller authentication、AdmissionReview validation 與選配的 workload authorization。`authorization.enabled` 預設為 `true`；policy 可由單一 `policy_file` 或多檔 `policy_dir` 載入。RBAC 僅應透過受管 namespace 的 RoleBinding 授予 Secret `list/update`。
+Webhook 機密讀取依序執行 caller authentication、AdmissionReview validation 與 workload authorization。`authorization.enabled` 預設為 `true`，policy 可由單一 `policy_file` 或多檔 `policy_dir` 載入。RBAC 應透過受管 namespace 的 RoleBinding 授予 Secret `list/update`。
 
-Delivery security gate使用獨立的`vault_agent_admission_security_decisions_total{gate,decision,reason}`觀測caller authentication與Admission contract。Metric固定只有14組series，不包含認證模式、principal、token、certificate、Admission UID、namespace或request body。Caller authentication拒絕不會進入Admission contract；contract拒絕不會進入workload authorization或外部機密fetch。
+Delivery security gate 使用獨立的 `vault_agent_admission_security_decisions_total{gate,decision,reason}` 觀測 caller authentication 與 Admission contract。Metric 固定只有 14 組 series，不包含認證模式、principal、token、certificate、Admission UID、namespace 或 request body。Caller authentication 拒絕後不會進入 Admission contract。Contract 拒絕後也不會進入 workload authorization 或外部機密 fetch。
 
-外部Secret讀取在每個caller完成workload authorization後才進入韌性層。Vault與AWS各自擁有active及queue容量，只對明確暫時性的冪等讀取執行有限retry。相同backend、path與keys只共享進行中的operation；完成後不保存結果cache，後續讀取會重新存取backend，避免延長已撤銷值的生命週期。觀測使用`vault_agent_secret_fetch_requests_total`、`secret_fetch_retries_total`、`secret_fetch_shared_total`、`secret_fetch_inflight`與`secret_fetch_queue_depth`，labels不包含Secret metadata或workload identity。
+每個 caller 通過 workload authorization 後，外部 Secret 讀取才會進入韌性層。Vault 與 AWS 各有自己的 active 與 queue 容量，只有明確分類為暫時性的冪等讀取會重試。相同 backend、path 與 keys 只共享進行中的 operation。完成後不保留 result cache，後續請求仍會讀取 backend，避免延長已撤銷值的生命週期。相關 metrics 不包含 Secret metadata 或 workload identity。
 
-此metric與`vault_agent_authorization_decisions_total`責任不同：前者表示request是否通過Webhook delivery安全契約，後者表示已驗證workload是否獲准讀取指定backend resource。
+兩組 metrics 的責任不同。`vault_agent_admission_security_decisions_total` 表示 request 是否通過 Webhook delivery 安全契約。`vault_agent_authorization_decisions_total` 表示已驗證的 workload 是否獲准讀取指定 backend resource。
