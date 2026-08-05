@@ -24,6 +24,12 @@ Base Deployment明確設定六個`SECRET_FETCH_*`環境變數。預設4秒是單
 
 `MAX_CONCURRENT_REQUESTS=16`與`MAX_QUEUED_REQUESTS=32`會分別套用到Vault及AWS，不是兩個backend共用。Queue滿時新unique fetch會fail fast；相同in-flight讀取的followers不占queue。調高容量前應先觀察backend quota、Pod CPU／memory與下列metrics，不得以Pod annotation讓workload自行覆寫容量。
 
+## Vault Kubernetes token輪替
+
+Kubernetes Auth使用Pod既有的projected ServiceAccount token掛載，不需要新增環境變數、volume或RBAC。啟動登入與每次實際重新認證都會重新讀取預設token檔案並建立新的`KubernetesAuth`，因此kubelet輪替檔案內容後，下一次Vault login會使用最新JWT。
+
+重新認證只在Vault Secret read回傳403時觸發，每個logical fetch最多一次auth recovery與一次驗證重讀。同一token generation的並行403只由單一leader讀檔及登入；其他waiter共用結果。讀檔或登入失敗會fail closed，不會退回舊JWT。此機制沒有背景watcher、主動refresh或自訂token path設定，static Vault token模式不受影響。
+
 ## Startup readiness
 
 Process 啟動後，`/readyz` 初始回傳 `503`。Application 先載入並驗證 Webhook TLS certificate/key pair，再依序 bind Webhook 與 operations listeners；兩個 listeners 都成功後才將 `/readyz` 切換為 `200`。若 operations listener bind 失敗，application 會關閉已取得的 Webhook listener並退出，不保留半啟動socket。

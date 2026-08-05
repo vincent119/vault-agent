@@ -119,6 +119,8 @@ Vault 支援兩種方式（二擇一）：
    - `vault.auth_k8s_path`：Vault 內 K8s auth mount path（例如 `im-devops-eks`）
    - `vault.auth_k8s_role`：Vault role（例如 `vault-agent`）
 
+Kubernetes Auth啟動登入與後續重新認證都會在該次登入前讀取目前的projected ServiceAccount token，並建立新的`KubernetesAuth`。Secret read回傳403時才會觸發一次重新認證；同一token generation的並行403由單一leader讀取token及登入，其他請求共用結果。系統不使用背景watcher、不提供自訂token path，也不會在讀取或登入失敗時退回舊JWT。靜態Vault token模式不會讀取ServiceAccount token。
+
 ---
 
 ## 7. Metrics / Telemetry

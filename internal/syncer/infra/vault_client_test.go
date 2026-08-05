@@ -2,9 +2,13 @@ package infra
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -45,6 +49,20 @@ func newVaultTestClient(t *testing.T, status int, body string) *VaultClient {
 type fakeVaultAuthenticator struct {
 	calls atomic.Int32
 	login func(context.Context, *vault.Client) (*vault.Secret, error)
+}
+
+type fakeVaultAuthFactory struct {
+	calls         atomic.Int32
+	authenticator vaultKubernetesAuthenticator
+	err           error
+}
+
+func (f *fakeVaultAuthFactory) New(context.Context) (vaultKubernetesAuthenticator, error) {
+	f.calls.Add(1)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.authenticator, nil
 }
 
 func (f *fakeVaultAuthenticator) Login(ctx context.Context, client *vault.Client) (*vault.Secret, error) {
@@ -107,7 +125,8 @@ func TestVaultClient_CoalescesConcurrentKubernetesReauthentication(t *testing.T)
 	}
 	client.SetToken("old-token")
 	authenticator := &fakeVaultAuthenticator{}
-	vaultClient := &VaultClient{client: client, mountPath: "secret", k8sAuth: authenticator}
+	factory := &fakeVaultAuthFactory{authenticator: authenticator}
+	vaultClient := &VaultClient{client: client, mountPath: "secret", k8sAuthFactory: factory}
 
 	const callers = 20
 	errorsCh := make(chan error, callers)
@@ -127,6 +146,9 @@ func TestVaultClient_CoalescesConcurrentKubernetesReauthentication(t *testing.T)
 	}
 	if calls := authenticator.calls.Load(); calls != 1 {
 		t.Fatalf("Kubernetes login calls = %d, want 1", calls)
+	}
+	if calls := factory.calls.Load(); calls != 1 {
+		t.Fatalf("Kubernetes auth factory calls = %d, want 1", calls)
 	}
 }
 
@@ -151,7 +173,8 @@ func TestVaultClient_ReauthenticationRetriesReadOnlyOnce(t *testing.T) {
 	}
 	client.SetToken("old-token")
 	authenticator := &fakeVaultAuthenticator{}
-	vaultClient := &VaultClient{client: client, mountPath: "secret", k8sAuth: authenticator}
+	factory := &fakeVaultAuthFactory{authenticator: authenticator}
+	vaultClient := &VaultClient{client: client, mountPath: "secret", k8sAuthFactory: factory}
 
 	_, err = vaultClient.FetchSecret(t.Context(), "team/app", nil)
 	if !errors.Is(err, domain.ErrSecretFetchFailed) || errors.Is(err, domain.ErrSecretFetchRetryable) {
@@ -162,6 +185,9 @@ func TestVaultClient_ReauthenticationRetriesReadOnlyOnce(t *testing.T) {
 	}
 	if got := authenticator.calls.Load(); got != 1 {
 		t.Fatalf("Kubernetes login calls = %d, want 1", got)
+	}
+	if got := factory.calls.Load(); got != 1 {
+		t.Fatalf("Kubernetes auth factory calls = %d, want 1", got)
 	}
 }
 
@@ -183,7 +209,8 @@ func TestVaultClient_ReauthenticationWaiterCancellationIsIndependent(t *testing.
 	if err != nil {
 		t.Fatalf("vault.NewClient() error = %v", err)
 	}
-	vaultClient := &VaultClient{client: client, mountPath: "secret", k8sAuth: authenticator}
+	factory := &fakeVaultAuthFactory{authenticator: authenticator}
+	vaultClient := &VaultClient{client: client, mountPath: "secret", k8sAuthFactory: factory}
 	firstCtx, cancelFirst := context.WithCancel(t.Context())
 	firstDone := make(chan error, 1)
 	secondDone := make(chan error, 1)
@@ -202,6 +229,164 @@ func TestVaultClient_ReauthenticationWaiterCancellationIsIndependent(t *testing.
 	}
 	if got := authenticator.calls.Load(); got != 1 {
 		t.Fatalf("Kubernetes login calls = %d, want 1", got)
+	}
+	if got := factory.calls.Load(); got != 1 {
+		t.Fatalf("Kubernetes auth factory calls = %d, want 1", got)
+	}
+}
+
+func TestVaultClient_ReauthenticationUsesRotatedServiceAccountToken(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("test-token-a"), 0o600); err != nil {
+		t.Fatalf("os.WriteFile() error = %v", err)
+	}
+
+	var loginTokens []string
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		switch request.URL.Path {
+		case "/v1/auth/test-auth/login":
+			body, err := io.ReadAll(request.Body)
+			if err != nil {
+				t.Errorf("io.ReadAll() error = %v", err)
+				writer.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			var payload struct {
+				JWT string `json:"jwt"`
+			}
+			if err := json.Unmarshal(body, &payload); err != nil {
+				t.Errorf("json.Unmarshal() error = %v", err)
+				writer.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			loginTokens = append(loginTokens, payload.JWT)
+			clientToken := "vault-token-a"
+			if payload.JWT == "test-token-b" {
+				clientToken = "vault-token-b"
+			}
+			_, _ = writer.Write([]byte(`{"auth":{"client_token":"` + clientToken + `"}}`))
+		case "/v1/secret/data/team/app":
+			if request.Header.Get("X-Vault-Token") != "vault-token-b" {
+				writer.WriteHeader(http.StatusForbidden)
+				_, _ = writer.Write([]byte(`{"errors":["permission denied"]}`))
+				return
+			}
+			_, _ = writer.Write([]byte(`{"data":{"data":{"key":"value"}}}`))
+		default:
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	factory := newFileVaultKubernetesAuthFactory("test-role", "test-auth", tokenPath)
+	client, err := newVaultClientWithK8sAuthFactory(t.Context(), server.URL, "secret", factory)
+	if err != nil {
+		t.Fatalf("newVaultClientWithK8sAuthFactory() error = %v", err)
+	}
+	if err := os.WriteFile(tokenPath, []byte("test-token-b"), 0o600); err != nil {
+		t.Fatalf("os.WriteFile() error = %v", err)
+	}
+
+	result, err := client.FetchSecret(t.Context(), "team/app", []string{"key"})
+	if err != nil {
+		t.Fatalf("FetchSecret() error = %v", err)
+	}
+	if result["key"] != "value" {
+		t.Fatalf("FetchSecret() value = %q, want value", result["key"])
+	}
+	want := []string{"test-token-a", "test-token-b"}
+	if len(loginTokens) != len(want) {
+		t.Fatalf("login token count = %d, want %d", len(loginTokens), len(want))
+	}
+	for i := range want {
+		if loginTokens[i] != want[i] {
+			t.Fatalf("login token[%d] = %q, want %q", i, loginTokens[i], want[i])
+		}
+	}
+}
+
+func TestVaultClient_ReauthenticationFactoryFailureFailsClosed(t *testing.T) {
+	const marker = "sensitive-token-path-marker"
+	vaultClient := newVaultTestClient(t, http.StatusForbidden, `{"errors":["permission denied"]}`)
+	vaultClient.client.SetToken("old-vault-token")
+	factory := &fakeVaultAuthFactory{err: errors.New(marker)}
+	vaultClient.k8sAuthFactory = factory
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		_, err := vaultClient.FetchSecret(t.Context(), "team/app", nil)
+		if !errors.Is(err, domain.ErrSecretFetchFailed) {
+			t.Fatalf("FetchSecret() attempt %d error = %v, want secret fetch failure", attempt, err)
+		}
+		if strings.Contains(err.Error(), marker) {
+			t.Fatalf("FetchSecret() error exposes a sensitive marker: %v", err)
+		}
+		if got := vaultClient.client.Token(); got != "old-vault-token" {
+			t.Fatalf("Vault token after attempt %d = %q, want old token", attempt, got)
+		}
+		if got := vaultClient.currentTokenGeneration(); got != 0 {
+			t.Fatalf("token generation after attempt %d = %d, want 0", attempt, got)
+		}
+	}
+	if got := factory.calls.Load(); got != 2 {
+		t.Fatalf("Kubernetes auth factory calls = %d, want 2", got)
+	}
+}
+
+func TestVaultClient_ReauthenticationFailureDoesNotUpdateState(t *testing.T) {
+	const marker = "sensitive-login-error-marker"
+	tests := []struct {
+		name  string
+		login func(context.Context, *vault.Client) (*vault.Secret, error)
+	}{
+		{name: "login error", login: func(context.Context, *vault.Client) (*vault.Secret, error) {
+			return nil, errors.New(marker)
+		}},
+		{name: "nil response", login: func(context.Context, *vault.Client) (*vault.Secret, error) {
+			return nil, nil
+		}},
+		{name: "nil auth", login: func(context.Context, *vault.Client) (*vault.Secret, error) {
+			return &vault.Secret{}, nil
+		}},
+		{name: "empty client token", login: func(context.Context, *vault.Client) (*vault.Secret, error) {
+			return &vault.Secret{Auth: &vault.SecretAuth{}}, nil
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vaultClient := newVaultTestClient(t, http.StatusForbidden, `{"errors":["permission denied"]}`)
+			vaultClient.client.SetToken("old-vault-token")
+			authenticator := &fakeVaultAuthenticator{login: tt.login}
+			vaultClient.k8sAuthFactory = &fakeVaultAuthFactory{authenticator: authenticator}
+
+			_, err := vaultClient.FetchSecret(t.Context(), "team/app", nil)
+			if !errors.Is(err, domain.ErrSecretFetchFailed) {
+				t.Fatalf("FetchSecret() error = %v, want secret fetch failure", err)
+			}
+			if strings.Contains(err.Error(), marker) {
+				t.Fatalf("FetchSecret() error exposes a sensitive marker: %v", err)
+			}
+			if got := vaultClient.client.Token(); got != "old-vault-token" {
+				t.Fatalf("Vault token = %q, want old token", got)
+			}
+			if got := vaultClient.currentTokenGeneration(); got != 0 {
+				t.Fatalf("token generation = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestVaultClient_StaticTokenModeDoesNotCreateKubernetesAuthenticator(t *testing.T) {
+	vaultClient := newVaultTestClient(t, http.StatusForbidden, `{"errors":["permission denied"]}`)
+	vaultClient.client.SetToken("static-token")
+
+	_, err := vaultClient.FetchSecret(t.Context(), "team/app", nil)
+	if !errors.Is(err, domain.ErrSecretFetchFailed) {
+		t.Fatalf("FetchSecret() error = %v, want secret fetch failure", err)
+	}
+	if vaultClient.k8sAuthFactory != nil {
+		t.Fatal("static token client unexpectedly has a Kubernetes auth factory")
 	}
 }
 
