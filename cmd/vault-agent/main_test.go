@@ -16,10 +16,17 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+	admissionv1 "k8s.io/api/admission/v1"
+
 	"vault-agent/internal/configs"
+	"vault-agent/internal/infra/metrics"
+	"vault-agent/internal/syncer/delivery"
 	"vault-agent/internal/syncer/domain"
 )
 
@@ -28,6 +35,41 @@ func readinessStatus(t *testing.T, readiness http.Handler) int {
 	recorder := httptest.NewRecorder()
 	readiness.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	return recorder.Code
+}
+
+type webhookSecurityTestMutator struct{}
+
+func (webhookSecurityTestMutator) Execute(context.Context, *admissionv1.AdmissionRequest) ([]byte, error) {
+	return []byte("[]"), nil
+}
+
+type webhookSecurityTestAuthenticator struct{}
+
+func (webhookSecurityTestAuthenticator) Authenticate(*http.Request) (delivery.CallerIdentity, error) {
+	return delivery.CallerIdentity{}, nil
+}
+
+func testCounterValue(t *testing.T, counter prometheus.Counter) float64 {
+	t.Helper()
+	metric := &dto.Metric{}
+	if err := counter.Write(metric); err != nil {
+		t.Fatalf("write counter metric: %v", err)
+	}
+	return metric.GetCounter().GetValue()
+}
+
+func TestBuildWebhookHandler_SecurityRecorderEnabled(t *testing.T) {
+	counter := metrics.AdmissionSecurityDecisionsTotal.WithLabelValues("caller_authentication", "allow", "authenticated")
+	before := testCounterValue(t, counter)
+	handler := buildWebhookHandler(webhookSecurityTestMutator{}, webhookSecurityTestAuthenticator{})
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/mutate", strings.NewReader("invalid admission review"))
+
+	handler.ServeHTTP(w, r)
+
+	if got := testCounterValue(t, counter); got != before+1 {
+		t.Fatalf("caller authentication counter = %v, want %v", got, before+1)
+	}
 }
 
 func TestReadinessHandler_StartsNotReadyAndTransitions(t *testing.T) {

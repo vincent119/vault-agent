@@ -308,7 +308,7 @@ func runServer() {
 		log.Fatal("failed to configure webhook security", zap.Error(err))
 	}
 	webhookMux := http.NewServeMux()
-	webhookMux.Handle("/mutate", delivery.NewWebhookHandler(mutateUC, authenticator))
+	webhookMux.Handle("/mutate", buildWebhookHandler(mutateUC, authenticator))
 	operationsMux := http.NewServeMux()
 	if cfg.Metrics.Enabled {
 		if cfg.Metrics.BasicAuth != "" {
@@ -413,6 +413,10 @@ func runServer() {
 		// graceful 已執行完 cleanup，這裡只負責 exit code
 	}
 	log.Info("server exited")
+}
+
+func buildWebhookHandler(mutator delivery.Mutator, authenticator delivery.RequestAuthenticator) *delivery.WebhookHandler {
+	return delivery.NewWebhookHandler(mutator, authenticator, delivery.NewAdmissionSecurityRecorder())
 }
 
 func buildWebhookSecurity(cfg *configs.Config) (delivery.RequestAuthenticator, *tls.Config, error) {
