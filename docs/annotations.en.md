@@ -35,7 +35,7 @@ The mutating webhook also uses `MutatingWebhookConfiguration.objectSelector` and
 
 Definition: `deployments/kustomize/base/admission.yaml`.
 
-> **Important**: This label must be placed under **`spec.template.metadata.labels`** (the Pod template), not the top-level `metadata.labels` of the Deployment. Placing it in the wrong location will not cause an error, but the webhook's `objectSelector` matches labels on the Pod object itself — Deployment labels are not inherited by Pods.
+> **Important**: Place this label under **`spec.template.metadata.labels`** in the Pod template. The webhook's `objectSelector` matches the Pod object, and Deployment labels are not inherited by Pods.
 
 ```yaml
 spec:
@@ -123,3 +123,22 @@ spec:
 ## 3. Secret sync (Secret label / annotations)
 
 The sync worker lists Secrets labeled with `inject-vault-agent=true` and uses the same annotations (backend/path/keys) to fetch and overwrite `Secret.Data`.
+
+### 3.1 Snapshot and revocation semantics
+
+The Sync Worker owns all `Data` in a managed Secret. After a successful external fetch, the returned key-value snapshot replaces the complete `Secret.Data` map.
+
+- A key removed from the remote snapshot is removed from the Kubernetes Secret during the next successful sync.
+- A successful empty snapshot clears existing `Secret.Data`. An already empty Secret is not updated again.
+- A failed fetch, denied request, or unknown backend preserves the previous data.
+- When `inject-vault-agent.keys` selects a subset, that selected snapshot still replaces the complete map.
+
+Keep application-managed keys in a separate Secret. Keys outside the remote snapshot are removed from a Secret managed by this worker.
+
+## 4. Workload policy
+
+When authorization is enabled, annotations describe a requested secret reference. Vault-Agent still checks the namespace, Pod ServiceAccount, backend, path, and keys before contacting the external backend. A request without a matching rule is denied.
+
+Large installations can combine `namespace_globs` with `path_prefix_templates`, such as `teams/{{namespace}}/`. File and directory policy sources use the same rule format. See [`configs/policy.sample.yaml`](../configs/policy.sample.yaml) for a complete example.
+
+Authorization metrics contain only fixed `surface`, `decision`, `reason`, and `backend` labels. Optional audit logging is disabled by default and omits paths, keys, RuleID values, object names, UIDs, credentials, and raw backend errors. Identity audit adds namespace and an available ServiceAccount only when it is enabled separately.

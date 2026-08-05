@@ -12,11 +12,11 @@
 
 ## 概覽 | Overview
 
-Vault-Agent 是一個以 **Go** 重新打造的 Kubernetes 密鑰同步控制器，遵循 **DDD（領域驅動設計）+ Clean Architecture** 原則，不依賴 DI 框架，完全使用標準函式庫 `net/http`。
+Vault-Agent 是以 **Go** 撰寫的 Kubernetes 機密注入與同步服務。Pod 建立時，Mutating Webhook 依 annotation 讀取 Vault 或 AWS Secrets Manager，並回傳 JSON Patch。背景 Worker 則把遠端資料的完整快照寫回 Kubernetes Secret。
 
-它解決了「應用程式部署時如何安全取得最新密鑰」的問題：不僅在 Pod 建立當下注入密鑰，也能在背景主動確保 Kubernetes Secret 與遠端密鑰儲存的資料一致。
+Webhook 的外部讀取依序通過 caller authentication、AdmissionReview contract validation 與 workload authorization。背景同步也會套用 workload authorization。專案採 DDD 與 Clean Architecture 分層，依賴在 `main.go` 手動組裝，HTTP server 使用標準函式庫 `net/http`。
 
-Vault-Agent is a **Go**-based Kubernetes secret sync controller following **DDD + Clean Architecture**, with no DI framework and a standard `net/http` server. It solves the problem of securely delivering up-to-date secrets to applications — both at Pod creation time and continuously in the background.
+Vault-Agent is a Go service for injecting and syncing Kubernetes secrets. The admission webhook reads Vault or AWS Secrets Manager only after caller authentication, AdmissionReview validation, and workload authorization. A background worker can also replace managed Kubernetes Secret data with the latest remote snapshot.
 
 ---
 
@@ -24,13 +24,13 @@ Vault-Agent is a **Go**-based Kubernetes secret sync controller following **DDD 
 
 | 功能 | 說明 |
 | ------ | ------ |
-| **Mutating Webhook** | `POST /mutate` — 解析 AdmissionReview，回傳 JSON Patch 將密鑰注入 Pod 環境變數 |
+| **Mutating Webhook** | `POST /mutate`：解析 AdmissionReview，回傳 JSON Patch 將機密注入 Pod 環境變數 |
 | **背景同步 Worker** | 定期掃描帶有標籤的 Kubernetes Secret，主動從遠端後端覆寫更新，確保資料一致 |
-| **多密鑰後端** | 同時支援 **HashiCorp Vault**（KV v2，Token / K8s Auth）與 **AWS Secrets Manager** |
+| **多機密後端** | 同時支援 **HashiCorp Vault**（KV v2，Token / K8s Auth）與 **AWS Secrets Manager** |
 | **可觀測性** | Prometheus `/metrics`、可選 OTLP gRPC Tracing、結構化日誌（zlogger） |
-| **啟動就緒** | `/readyz` 初始回傳 `503`；TLS key pair 有效且 Webhook、operations listeners 都成功 bind 後才回傳 `200` |
-| **優雅關機** | Kubernetes 使用 5 秒 native preStop 與 45 秒 termination budget；收到 `SIGINT`/`SIGTERM` 後 `/readyz` 回傳 `503`，並在共用 30 秒內依序停止 HTTP、等待 Worker、清理 tracer |
-| **安全執行** | 以 non-root（UID/GID 10000）執行；Webhook 只攔截 opt-in Pod，並以 2 replicas 與 `failurePolicy: Fail` 防止缺少機密仍繼續建立 |
+| **啟動就緒** | `/readyz` 初始回傳 `503`。TLS key pair 有效且兩個 listeners 都成功 bind 後才回傳 `200` |
+| **優雅關機** | Kubernetes 使用 5 秒 native preStop 與 45 秒 termination budget。收到 `SIGINT` 或 `SIGTERM` 後，程式先撤下 readiness，再取消外部讀取並清理服務 |
+| **安全執行** | 以 non-root（UID/GID 10000）執行。Webhook 只攔截 opt-in Pod，正式 overlay 使用 2 replicas 與 `failurePolicy: Fail` |
 
 ---
 
@@ -86,7 +86,7 @@ make test
 
 **執行 lint：**
 
-先依[官方安裝文件](https://golangci-lint.run/docs/welcome/install/local/)安裝`.golangci-lint-version`指定的binary版本；Makefile會拒絕其他版本。
+先依[官方安裝文件](https://golangci-lint.run/docs/welcome/install/local/)安裝 `.golangci-lint-version` 指定的 binary 版本。Makefile 會拒絕其他版本。
 
 ```bash
 golangci-lint config verify -c .golangci.yml
@@ -101,7 +101,7 @@ make lint
 kubectl apply -k deployments/kustomize/base
 ```
 
-> 若要啟用背景同步 Worker，需提供 `k8s.kubeconfig`（或以 In-Cluster 方式執行）；否則僅啟動 HTTP 端點。
+> 若要啟用背景同步 Worker，需提供 `k8s.kubeconfig`（或以 In-Cluster 方式執行）。否則僅啟動 HTTP 端點。
 >
 > 背景同步遇到短暫的 Kubernetes update conflict 時會執行 bounded retry，且不會重複讀取外部機密。若同步 opt-in 或 backend/path/keys 在 conflict 期間改變，本輪會停止寫入並由下一輪重新驗證授權與讀取資料。
 

@@ -20,6 +20,5 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
   - Prometheus metrics with enable/disable switch and optional Basic Auth for `/metrics`
   - OpenTelemetry tracing with enable/disable switch and OTLP/stdout exporters
   - Structured logging via `zlogger` with request_id correlation
-- Docker multi-stage build with pinned image digests; runs as non-root (UID/GID 10000) with timezone set.
+- Docker multi-stage build with pinned image digests. The container runs as non-root (UID/GID 10000) with timezone set.
 - Formal documentation split into Traditional Chinese and English under `docs/`.
-

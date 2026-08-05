@@ -130,16 +130,16 @@ spec:
 受管 Secret 的 `Data` 由 Sync Worker 專屬管理。外部機密 fetch 成功後，回傳的 key-value 完整快照會取代整個 `Secret.Data`，不會與現有資料 merge。
 
 - 遠端快照已缺少的 key 會從 Kubernetes Secret 移除，使機密撤銷能在下次成功同步時生效。
-- 成功取得空集合時，現有 `Secret.Data` 會被清空；若原本已為空，不會發出無效 Update。
+- 成功取得空集合時，現有 `Secret.Data` 會被清空。若原本已為空，不會發出無效 Update。
 - fetch 失敗、未授權或 backend 未知時，保留原 `Secret.Data`，不會將錯誤解讀為空集合。
 - 即使 `inject-vault-agent.keys` 只指定部分 key，fetcher 回傳的選定快照仍會取代整個 `Secret.Data`。
 
-不要在帶有同步 label 的 Secret 中手動維護其他 key；這些 key 不屬於遠端快照，會在下次成功同步時被移除。
+受管 Secret 內不要混放手動維護的 key。遠端快照不含這些 key，下次成功同步時會將它們移除。
 
-## Workload policy
+## 4. Workload policy
 
-authorization 啟用時，annotation 只代表機密引用要求，不代表已獲授權。vault-agent 會依 namespace、Pod ServiceAccount、backend、path 與 keys 判斷；未匹配規則時在外部 fetch 前拒絕。
+Authorization 啟用時，annotation 只描述機密引用要求。Vault-Agent 仍會依 namespace、Pod ServiceAccount、backend、path 與 keys 判斷是否放行，未匹配規則時會在外部 fetch 前拒絕。
 
 大量 namespace 可使用 `namespace_globs` 搭配 `path_prefix_templates`，例如 `teams/{{namespace}}/`。單檔與目錄規則格式相同，完整範例見 `configs/policy.sample.yaml`。
 
-授權決策 metrics 只使用固定的 surface、decision、reason、backend，不會記錄本頁 annotations 的 path 或 keys。選配 audit 預設關閉；即使啟用，也不會記錄 path、keys、RuleID、Pod／Secret name、UID、credential 或 raw backend error。只有另外啟用 identity audit 時，才會加入 namespace，以及 Webhook 請求可取得的 ServiceAccount。
+授權決策 metrics 只使用固定的 surface、decision、reason、backend，不會記錄本頁 annotations 的 path 或 keys。選配 audit 預設關閉。即使啟用，也不會記錄 path、keys、RuleID、Pod／Secret name、UID、credential 或 raw backend error。只有另外啟用 identity audit 時，才會加入 namespace，以及 Webhook 請求可取得的 ServiceAccount。
