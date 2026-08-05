@@ -26,7 +26,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/vincent119/commons/graceful"
 	"github.com/vincent119/zlogger"
-	"go.uber.org/zap"
 )
 
 type syncWorkerRunner interface {
@@ -48,6 +47,21 @@ type fetchShutdowner interface {
 type fetchLifecycle struct {
 	once     sync.Once
 	fetchers []fetchShutdowner
+}
+
+type loadConfigFunc func() (*configs.Config, error)
+type initLoggerFunc func(string, *configs.LogConfig) (*logger.Lifecycle, error)
+
+func initializeServerLogger(loadConfig loadConfigFunc, initLogger initLoggerFunc) (*configs.Config, *logger.Lifecycle, error) {
+	cfg, err := loadConfig()
+	if err != nil {
+		return nil, nil, fmt.Errorf("load config: %w", err)
+	}
+	lifecycle, err := initLogger(cfg.App.Env, &cfg.Log)
+	if err != nil {
+		return nil, nil, fmt.Errorf("initialize logger: %w", err)
+	}
+	return cfg, lifecycle, nil
 }
 
 func (l *fetchLifecycle) add(fetcher fetchShutdowner) {
@@ -212,22 +226,20 @@ func main() {
 	if len(os.Args) > 1 {
 		os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
 	}
-	runServer()
+	if err := runServer(); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 }
 
-func runServer() {
-	// 1. 載入設定
-	cfg, err := configs.LoadConfig()
+func runServer() error {
+	// 1. 載入設定並初始化全域 Logger
+	cfg, loggerLifecycle, err := initializeServerLogger(configs.LoadConfig, logger.InitLogger)
 	if err != nil {
-		zlogger.Fatal("load config failed", zap.Error(err))
+		return err
 	}
-
-	// 2. 初始化全域 Logger
-	log, err := logger.InitLogger(cfg.App.Env, &cfg.Log)
-	if err != nil {
-		zlogger.Fatal("init logger failed", zap.Error(err))
-	}
-	defer func() { _ = log.Sync() }()
+	log := loggerLifecycle.Logger
+	defer func() { _ = loggerLifecycle.Close() }()
 
 	log.Info("config loaded",
 		zlogger.String("app.name", cfg.App.Name),
@@ -250,7 +262,7 @@ func runServer() {
 		zlogger.Int("secret_fetch.max_queued_requests", cfg.SecretFetch.MaxQueuedRequests),
 	)
 
-	// 3. OTLP Tracing（僅在 telemetry.enabled 時）
+	// 2. OTLP Tracing（僅在 telemetry.enabled 時）
 	var shutdownTracer func(context.Context) error
 	if cfg.Telemetry.Enabled {
 		if cfg.Telemetry.OTLPEndpoint == "" {
@@ -260,12 +272,12 @@ func runServer() {
 				zlogger.String("telemetry.otlp_endpoint", cfg.Telemetry.OTLPEndpoint),
 				zlogger.String("telemetry.otlp_transport", cfg.Telemetry.OTLPTransport),
 				zlogger.String("telemetry.otlp_compression", cfg.Telemetry.OTLPCompression),
-				zap.Bool("telemetry.otlp_headers.set", cfg.Telemetry.OTLPHeaders != ""),
+				zlogger.Bool("telemetry.otlp_headers.set", cfg.Telemetry.OTLPHeaders != ""),
 				zlogger.Bool("telemetry.otlp_basic_auth.set", cfg.Telemetry.OTLPBasicAuth != ""))
 		}
 		st, err := telemetry.InitTracer(context.Background(), cfg.App.Name, &cfg.Telemetry)
 		if err != nil {
-			log.Warn("init tracer failed, continuing without tracing", zap.Error(err))
+			log.Warn("init tracer failed, continuing without tracing", zlogger.Err(err))
 		} else {
 			shutdownTracer = st
 		}
@@ -273,16 +285,16 @@ func runServer() {
 		log.Info("telemetry disabled")
 	}
 
-	// 4. K8s Repository（kubeconfig 為空時僅用 In-Cluster）
+	// 3. K8s Repository（kubeconfig 為空時僅用 In-Cluster）
 	k8sRepo, err := infra.NewK8sRepository(cfg.K8s.Kubeconfig)
 	if err != nil {
-		log.Warn("k8s repository disabled (no kubeconfig and not in-cluster), sync worker will not run", zap.Error(err))
+		log.Warn("k8s repository disabled (no kubeconfig and not in-cluster), sync worker will not run", zlogger.Err(err))
 		k8sRepo = nil
 	} else {
 		log.Info("k8s repository initialized")
 	}
 
-	// 5. 機密來源 Fetchers
+	// 4. 機密來源 Fetchers
 	fetchers := make(map[string]domain.SecretFetcher)
 	fetchLifecycle := &fetchLifecycle{}
 	resilienceOptions := secretFetchResilienceOptions(cfg.SecretFetch)
@@ -290,11 +302,11 @@ func runServer() {
 		log.Info("vault backend enabled (token auth)")
 		vaultClient, err := infra.NewVaultClient(cfg.Vault.Address, cfg.Vault.Token, cfg.Vault.MountPath)
 		if err != nil {
-			log.Fatal("init vault client failed", zap.Error(err))
+			log.Fatal("init vault client failed", zlogger.Err(err))
 		}
 		resilient, err := infra.NewResilientSecretFetcher("vault", vaultClient, resilienceOptions)
 		if err != nil {
-			log.Fatal("init vault resilience failed", zap.Error(err))
+			log.Fatal("init vault resilience failed", zlogger.Err(err))
 		}
 		fetchLifecycle.add(resilient)
 		fetchers["vault"] = resilient
@@ -302,11 +314,11 @@ func runServer() {
 		log.Info("vault backend enabled (kubernetes auth)")
 		vaultClient, err := infra.NewVaultClientWithK8sAuth(context.Background(), cfg.Vault.Address, cfg.Vault.MountPath, cfg.Vault.AuthK8sPath, cfg.Vault.AuthK8sRole)
 		if err != nil {
-			log.Fatal("init vault client failed", zap.Error(err))
+			log.Fatal("init vault client failed", zlogger.Err(err))
 		}
 		resilient, err := infra.NewResilientSecretFetcher("vault", vaultClient, resilienceOptions)
 		if err != nil {
-			log.Fatal("init vault resilience failed", zap.Error(err))
+			log.Fatal("init vault resilience failed", zlogger.Err(err))
 		}
 		fetchLifecycle.add(resilient)
 		fetchers["vault"] = resilient
@@ -314,23 +326,23 @@ func runServer() {
 		log.Warn("vault not configured (no token nor k8s auth), backend vault will be unavailable for mutate/sync")
 	}
 
-	log.Info("aws backend enabled", zap.String("aws.region", cfg.AWS.Region))
+	log.Info("aws backend enabled", zlogger.String("aws.region", cfg.AWS.Region))
 	awsClient, err := infra.NewAWSClient(context.Background(), cfg.AWS.Region)
 	if err != nil {
-		log.Fatal("init aws client failed", zap.Error(err))
+		log.Fatal("init aws client failed", zlogger.Err(err))
 	}
 	resilientAWS, err := infra.NewResilientSecretFetcher("aws", awsClient, resilienceOptions)
 	if err != nil {
-		log.Fatal("init aws resilience failed", zap.Error(err))
+		log.Fatal("init aws resilience failed", zlogger.Err(err))
 	}
 	fetchLifecycle.add(resilientAWS)
 	fetchers["aws"] = resilientAWS
 
-	// 6. Application 層
+	// 5. Application 層
 	metrics.InitMetrics()
 	authzOptions, policyReloader, err := buildAuthorization(cfg.Authorization)
 	if err != nil {
-		log.Fatal("failed to load workload policy", zap.Error(err))
+		log.Fatal("failed to load workload policy", zlogger.Err(err))
 	}
 	if cfg.Authorization.Enabled {
 		metrics.AuthorizationEnforcementEnabled.Set(1)
@@ -356,11 +368,11 @@ func runServer() {
 		log.Info("sync worker disabled")
 	}
 
-	// 7. 分離 Webhook 與維運路由
+	// 6. 分離 Webhook 與維運路由
 	readiness := newReadinessState()
 	authenticator, webhookTLS, err := buildWebhookSecurity(cfg)
 	if err != nil {
-		log.Fatal("failed to configure webhook security", zap.Error(err))
+		log.Fatal("failed to configure webhook security", zlogger.Err(err))
 	}
 	webhookMux := http.NewServeMux()
 	webhookMux.Handle("/mutate", buildWebhookHandler(mutateUC, authenticator))
@@ -389,7 +401,7 @@ func runServer() {
 	}
 	operationsServer := &http.Server{Addr: fmt.Sprintf(":%d", cfg.Operations.Port), Handler: operationsMux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 
-	// 8. 組裝 graceful 主任務：啟動 Sync Worker（若有）+ HTTP Server，等候訊號
+	// 7. 組裝 graceful 主任務：啟動 Sync Worker（若有）+ HTTP Server，等候訊號
 	tlsCfg := cfg.TLS
 	var syncWorkerDone <-chan struct{}
 	var policyReloaderDone <-chan struct{}
@@ -424,7 +436,7 @@ func runServer() {
 		go serve(func() error { return webhookServer.ServeTLS(listeners.webhook, "", "") })
 		go serve(func() error { return operationsServer.Serve(listeners.operations) })
 		readiness.markReady()
-		log.Info("servers listening", zap.String("webhook.addr", webhookServer.Addr), zap.String("operations.addr", operationsServer.Addr))
+		log.Info("servers listening", zlogger.String("webhook.addr", webhookServer.Addr), zlogger.String("operations.addr", operationsServer.Addr))
 		waitErr := waitForTermination(ctx, errCh, readiness)
 		if ctx.Err() != nil {
 			log.Info("shutdown signal received")
@@ -469,10 +481,11 @@ func runServer() {
 	}))
 
 	if err := graceful.Run(task, opts...); err != nil {
-		log.Error("application exited with error", zap.Error(err))
+		log.Error("application exited with error", zlogger.Err(err))
 		// graceful 已執行完 cleanup，這裡只負責 exit code
 	}
 	log.Info("server exited")
+	return nil
 }
 
 func buildWebhookHandler(mutator delivery.Mutator, authenticator delivery.RequestAuthenticator) *delivery.WebhookHandler {

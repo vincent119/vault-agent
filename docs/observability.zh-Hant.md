@@ -71,3 +71,6 @@
 
 - `log.*` 由 `configs/config.yaml` 或環境變數 `LOG_*` 載入
 - Webhook 入口會產生 `X-Request-ID`，並注入到 context；delivery/application/infra 層使用 `zlogger.*Context` 會自動帶入 request_id
+- Logger使用zlogger v1.1.0 `Configure`全域初始化；同一process只允許一次成功設定，初始化錯誤會停止server啟動，不會使用deprecated `Init`或panic recovery
+- 關機時在最後一筆shutdown log之後先執行`Sync`，再執行zlogger cleanup；即使Sync失敗仍會釋放logger持有的資源
+- JSON format不輸出ANSI顏色碼。File output新建目錄／檔案預設權限為`0700`／`0600`，且`file_name`只接受安全leaf name

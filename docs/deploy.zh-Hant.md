@@ -20,6 +20,10 @@ Deployment 透過環境變數注入設定（例如 `APP_ENV`、`APP_PORT`、`K8S
 
 > 建議：敏感資訊（Vault token、AWS credentials、metrics basic auth 等）一律放 Secret；非敏感設定放 ConfigMap 或直接在 Deployment env 設定。
 
+Logger使用zlogger v1.1.0 strict `ConfigPatch`契約。未知level／format／output、重複output或不安全`file_name`會讓Pod啟動失敗，不會靜默fallback。Prod overlay使用JSON console，不含ANSI顏色碼；若另行啟用file output，未提供`log_path`時使用`./logs`，新建目錄與檔案預設權限為`0700`與`0600`。目前Deployment未新增file volume、rotation或permission設定。
+
+Logger在單一process只Configure一次，並在server shutdown與最後一筆log完成後先Sync再執行cleanup。Logger初始化失敗會在任何Vault／AWS client、worker或HTTP listener建立前停止。
+
 Base Deployment明確設定六個`SECRET_FETCH_*`環境變數。預設4秒是單一logical fetch的完整預算，低於Admission webhook的5秒`timeoutSeconds`，保留response encoding與network回傳時間。若overlay調整Webhook timeout，必須同時檢查fetch總預算，避免backend工作超過caller可等待時間。
 
 `MAX_CONCURRENT_REQUESTS=16`與`MAX_QUEUED_REQUESTS=32`會分別套用到Vault及AWS，不是兩個backend共用。Queue滿時新unique fetch會fail fast；相同in-flight讀取的followers不占queue。調高容量前應先觀察backend quota、Pod CPU／memory與下列metrics，不得以Pod annotation讓workload自行覆寫容量。

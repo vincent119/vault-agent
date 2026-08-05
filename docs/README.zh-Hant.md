@@ -98,7 +98,7 @@ Webhook 只會處理符合 `objectSelector` 的 Pod（見 `deployments/kustomize
 ### 5.1 重要設定摘要
 
 - **`app`**：服務名稱、port、env
-- **`log`**：對應 `zlogger.Config`（level/format/outputs...）
+- **`log`**：由adapter轉成zlogger v1.1.0 `ConfigPatch`，使用strict validation與明確cleanup
 - **`vault`**：Vault 地址、KV v2 mount、Token 或 K8s Auth（二擇一）
 - **`aws`**：region
 - **`k8s.kubeconfig`**：

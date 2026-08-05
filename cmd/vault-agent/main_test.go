@@ -22,13 +22,70 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/vincent119/zlogger"
 	admissionv1 "k8s.io/api/admission/v1"
 
 	"vault-agent/internal/configs"
+	appLogger "vault-agent/internal/infra/logger"
 	"vault-agent/internal/infra/metrics"
 	"vault-agent/internal/syncer/delivery"
 	"vault-agent/internal/syncer/domain"
 )
+
+func TestInitializeServerLogger_LoadFailureShortCircuits(t *testing.T) {
+	loadErr := errors.New("load failed")
+	initCalls := 0
+	config, lifecycle, err := initializeServerLogger(
+		func() (*configs.Config, error) { return nil, loadErr },
+		func(string, *configs.LogConfig) (*appLogger.Lifecycle, error) {
+			initCalls++
+			return nil, nil
+		},
+	)
+	if !errors.Is(err, loadErr) {
+		t.Fatalf("initializeServerLogger() error = %v, want load failure", err)
+	}
+	if config != nil || lifecycle != nil {
+		t.Fatal("initializeServerLogger() returned state after load failure")
+	}
+	if initCalls != 0 {
+		t.Fatalf("logger initializer calls = %d, want 0", initCalls)
+	}
+}
+
+func TestInitializeServerLogger_LoggerFailureShortCircuits(t *testing.T) {
+	initErr := errors.New("logger failed")
+	config, lifecycle, err := initializeServerLogger(
+		func() (*configs.Config, error) { return &configs.Config{}, nil },
+		func(string, *configs.LogConfig) (*appLogger.Lifecycle, error) { return nil, initErr },
+	)
+	if !errors.Is(err, initErr) {
+		t.Fatalf("initializeServerLogger() error = %v, want logger failure", err)
+	}
+	if config != nil || lifecycle != nil {
+		t.Fatal("initializeServerLogger() returned state after logger failure")
+	}
+}
+
+func TestInitializeServerLogger_ReturnsConfiguredLifecycle(t *testing.T) {
+	wantConfig := &configs.Config{App: configs.AppConfig{Env: "prod"}}
+	wantLifecycle := &appLogger.Lifecycle{Logger: zlogger.NewNop()}
+	config, lifecycle, err := initializeServerLogger(
+		func() (*configs.Config, error) { return wantConfig, nil },
+		func(env string, _ *configs.LogConfig) (*appLogger.Lifecycle, error) {
+			if env != "prod" {
+				t.Fatalf("logger environment = %q, want prod", env)
+			}
+			return wantLifecycle, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("initializeServerLogger() error = %v", err)
+	}
+	if config != wantConfig || lifecycle != wantLifecycle {
+		t.Fatal("initializeServerLogger() did not preserve configured state")
+	}
+}
 
 func readinessStatus(t *testing.T, readiness http.Handler) int {
 	t.Helper()
