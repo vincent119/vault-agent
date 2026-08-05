@@ -14,9 +14,9 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-# 依 TARGETARCH 建置（BuildKit/buildx 會依 --platform 注入）。預設 amd64；若節點是 arm64 請用 buildx --platform linux/arm64 或下方多架構指令
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+# 使用 BuildKit 依每個 target platform 注入的值，避免不同架構共用錯誤的 binary。
+ARG TARGETOS
+ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
       -trimpath \
       -ldflags="-s -w" \
