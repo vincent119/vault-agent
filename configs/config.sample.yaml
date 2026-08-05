@@ -29,6 +29,14 @@ k8s:
 sync:
   interval_seconds: 60
 
+secret_fetch:
+  timeout_seconds: 4 # queue、backoff、重新認證與所有 attempts 共用的總預算
+  max_attempts: 3 # 包含第一次讀取；設為 1 時不執行一般 retry
+  initial_backoff_milliseconds: 100
+  max_backoff_milliseconds: 800
+  max_concurrent_requests: 16 # Vault 與 AWS 各自擁有此 active 容量
+  max_queued_requests: 32 # 每個 backend 的等待容量；設為 0 時 active 滿即拒絕
+
 telemetry:
   enabled: true
   otlp_endpoint: ""           # 空則輸出 stdout；非空則送 OTLP（依 otlp_transport 用 gRPC 或 HTTP）

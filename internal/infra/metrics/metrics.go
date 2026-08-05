@@ -11,6 +11,18 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
+const (
+	SecretFetchBackendVault = "vault"
+	SecretFetchBackendAWS   = "aws"
+
+	SecretFetchResultSuccess    = "success"
+	SecretFetchResultNotFound   = "not_found"
+	SecretFetchResultFailed     = "failed"
+	SecretFetchResultTimeout    = "timeout"
+	SecretFetchResultCanceled   = "canceled"
+	SecretFetchResultOverloaded = "overloaded"
+)
+
 var (
 	// MutateRequestsTotal 紀錄 Webhook 收到請求的次數
 	MutateRequestsTotal = promauto.NewCounterVec(
@@ -39,6 +51,36 @@ var (
 		},
 		[]string{"backend"}, // 例: vault, aws
 	)
+
+	// SecretFetchRequestsTotal 依固定backend與最終結果記錄每個caller的logical fetch。
+	SecretFetchRequestsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "vault_agent_secret_fetch_requests_total",
+		Help: "Total number of logical secret fetch requests",
+	}, []string{"backend", "result"})
+
+	// SecretFetchRetriesTotal 記錄decorator排定的一般retry次數。
+	SecretFetchRetriesTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "vault_agent_secret_fetch_retries_total",
+		Help: "Total number of secret fetch retries",
+	}, []string{"backend"})
+
+	// SecretFetchSharedTotal 記錄加入既有in-flight operation的caller次數。
+	SecretFetchSharedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "vault_agent_secret_fetch_shared_total",
+		Help: "Total number of secret fetch requests sharing an in-flight operation",
+	}, []string{"backend"})
+
+	// SecretFetchInflight 表示實際占用backend active slot的operation數。
+	SecretFetchInflight = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "vault_agent_secret_fetch_inflight",
+		Help: "Current number of active secret fetch operations",
+	}, []string{"backend"})
+
+	// SecretFetchQueueDepth 表示已接受且正在等待active slot的operation數。
+	SecretFetchQueueDepth = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "vault_agent_secret_fetch_queue_depth",
+		Help: "Current number of queued secret fetch operations",
+	}, []string{"backend"})
 
 	// AuthorizationEnforcementEnabled 表示 workload policy 是否強制執行。
 	AuthorizationEnforcementEnabled = promauto.NewGauge(prometheus.GaugeOpts{
@@ -86,6 +128,23 @@ func InitMetrics() {
 	// 預先建立 SyncErrorsTotal 的 label 組合
 	SyncErrorsTotal.WithLabelValues("vault").Add(0)
 	SyncErrorsTotal.WithLabelValues("aws").Add(0)
+
+	for _, backend := range []string{SecretFetchBackendVault, SecretFetchBackendAWS} {
+		for _, result := range []string{
+			SecretFetchResultSuccess,
+			SecretFetchResultNotFound,
+			SecretFetchResultFailed,
+			SecretFetchResultTimeout,
+			SecretFetchResultCanceled,
+			SecretFetchResultOverloaded,
+		} {
+			SecretFetchRequestsTotal.WithLabelValues(backend, result).Add(0)
+		}
+		SecretFetchRetriesTotal.WithLabelValues(backend).Add(0)
+		SecretFetchSharedTotal.WithLabelValues(backend).Add(0)
+		SecretFetchInflight.WithLabelValues(backend).Set(0)
+		SecretFetchQueueDepth.WithLabelValues(backend).Set(0)
+	}
 
 	for _, result := range []string{"success", "unchanged", "failure"} {
 		PolicyReloadTotal.WithLabelValues(result).Add(0)

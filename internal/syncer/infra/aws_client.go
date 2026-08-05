@@ -4,11 +4,14 @@ package infra
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsretry "github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
+	"github.com/aws/aws-sdk-go-v2/service/secretsmanager/types"
 	"github.com/vincent119/zlogger"
 
 	"vault-agent/internal/syncer/domain"
@@ -16,7 +19,8 @@ import (
 
 // AWSClient 實作 domain.SecretFetcher 介面，從 AWS Secrets Manager 讀取機密資料。
 type AWSClient struct {
-	sm secretsManagerAPI
+	sm              secretsManagerAPI
+	retryClassifier interface{ IsErrorRetryable(error) bool }
 }
 
 type secretsManagerAPI interface {
@@ -25,15 +29,20 @@ type secretsManagerAPI interface {
 
 // NewAWSClient 建立一個 AWS Secrets Manager Client，Region 由環境變數或 config 決定。
 func NewAWSClient(ctx context.Context, region string) (*AWSClient, error) {
-	cfg, err := config.LoadDefaultConfig(ctx,
-		config.WithRegion(region),
-	)
+	cfg, err := loadAWSConfig(ctx, region)
 	if err != nil {
-		zlogger.Error("aws client create failed", zlogger.String("aws.region", region), zlogger.Err(err))
-		return nil, fmt.Errorf("aws load config: %w", err)
+		zlogger.Error("aws client create failed", zlogger.String("error.category", "client_initialization_failed"))
+		return nil, fmt.Errorf("aws client initialization failed")
 	}
 	zlogger.Info("aws client created", zlogger.String("aws.region", region))
-	return &AWSClient{sm: secretsmanager.NewFromConfig(cfg)}, nil
+	return &AWSClient{sm: secretsmanager.NewFromConfig(cfg), retryClassifier: awsretry.NewStandard()}, nil
+}
+
+func loadAWSConfig(ctx context.Context, region string) (aws.Config, error) {
+	return config.LoadDefaultConfig(ctx,
+		config.WithRegion(region),
+		config.WithRetryMaxAttempts(1),
+	)
 }
 
 // FetchSecret 從 AWS Secrets Manager 讀取機密，secret 值通常為 JSON 格式。
@@ -44,11 +53,25 @@ func (ac *AWSClient) FetchSecret(ctx context.Context, path string, keys []string
 		SecretId: aws.String(path),
 	})
 	if err != nil {
-		zlogger.Warn("aws fetch secret failed", zlogger.String("error.category", "secret_fetch_failed"))
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		zlogger.WarnContext(ctx, "aws fetch secret failed", zlogger.String("error.category", "secret_fetch_failed"))
+		var notFound *types.ResourceNotFoundException
+		if errors.As(err, &notFound) {
+			return nil, domain.ErrSecretNotFound
+		}
+		classifier := ac.retryClassifier
+		if classifier == nil {
+			classifier = awsretry.NewStandard()
+		}
+		if classifier.IsErrorRetryable(err) {
+			return nil, domain.ErrSecretFetchRetryable
+		}
 		return nil, domain.ErrSecretFetchFailed
 	}
 	if out.SecretString == nil {
-		zlogger.Warn("aws secret not found", zlogger.String("error.category", "secret_not_found"))
+		zlogger.WarnContext(ctx, "aws secret not found", zlogger.String("error.category", "secret_not_found"))
 		return nil, domain.ErrSecretNotFound
 	}
 

@@ -402,3 +402,43 @@ func TestBuildAuthorization_InvalidInitialPolicyFailsClosed(t *testing.T) {
 		t.Fatal("invalid initial policy must fail authorization startup")
 	}
 }
+
+type fakeFetchShutdowner struct {
+	calls int
+}
+
+func (f *fakeFetchShutdowner) Shutdown() {
+	f.calls++
+}
+
+func TestFetchLifecycle_ShutdownIsIdempotent(t *testing.T) {
+	first := &fakeFetchShutdowner{}
+	second := &fakeFetchShutdowner{}
+	lifecycle := &fetchLifecycle{}
+	lifecycle.add(first)
+	lifecycle.add(nil)
+	lifecycle.add(second)
+
+	lifecycle.shutdown()
+	lifecycle.shutdown()
+
+	if first.calls != 1 || second.calls != 1 {
+		t.Fatalf("fetch shutdown calls = %d, %d, want 1 each", first.calls, second.calls)
+	}
+}
+
+func TestSecretFetchResilienceOptions_ConvertsUnits(t *testing.T) {
+	options := secretFetchResilienceOptions(configs.SecretFetchConfig{
+		TimeoutSeconds:             4,
+		MaxAttempts:                3,
+		InitialBackoffMilliseconds: 100,
+		MaxBackoffMilliseconds:     800,
+		MaxConcurrentRequests:      16,
+		MaxQueuedRequests:          32,
+	})
+	if options.Timeout != 4*time.Second || options.InitialBackoff != 100*time.Millisecond ||
+		options.MaxBackoff != 800*time.Millisecond || options.MaxAttempts != 3 ||
+		options.MaxConcurrentRequests != 16 || options.MaxQueuedRequests != 32 {
+		t.Fatalf("resilience options = %+v, want converted config", options)
+	}
+}

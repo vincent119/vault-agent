@@ -24,6 +24,12 @@ var ErrSecretNotFound = errors.New("secret not found")
 // ErrSecretFetchFailed 代表外部機密系統呼叫失敗（網路、憑證等原因）。
 var ErrSecretFetchFailed = errors.New("secret fetch failed")
 
+// ErrSecretFetchRetryable 代表 adapter 已安全分類為暫時性失敗。
+var ErrSecretFetchRetryable = fmt.Errorf("%w: retryable", ErrSecretFetchFailed)
+
+// ErrSecretFetchOverloaded 代表 backend 的 active 與 queue 容量均已用盡。
+var ErrSecretFetchOverloaded = fmt.Errorf("%w: overloaded", ErrSecretFetchFailed)
+
 // SecretFetcher 定義從任何機密來源 (Vault / AWS Secrets Manager) 取得機密資料的抽象介面。
 // 所有實作皆置於 infra 層。
 type SecretFetcher interface {
