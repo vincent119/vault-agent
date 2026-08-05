@@ -128,10 +128,17 @@ type OperationsConfig struct {
 
 // AuthorizationConfig 定義 workload policy 的開關與互斥載入來源。
 type AuthorizationConfig struct {
-	Enabled               bool   `mapstructure:"enabled"`
-	PolicyFile            string `mapstructure:"policy_file"`
-	PolicyDir             string `mapstructure:"policy_dir"`
-	ReloadIntervalSeconds int    `mapstructure:"reload_interval_seconds"`
+	Enabled               bool                     `mapstructure:"enabled"`
+	PolicyFile            string                   `mapstructure:"policy_file"`
+	PolicyDir             string                   `mapstructure:"policy_dir"`
+	ReloadIntervalSeconds int                      `mapstructure:"reload_interval_seconds"`
+	Audit                 AuthorizationAuditConfig `mapstructure:"audit"`
+}
+
+// AuthorizationAuditConfig 控制授權決策 audit 與 workload identity 欄位。
+type AuthorizationAuditConfig struct {
+	Enabled         bool `mapstructure:"enabled"`
+	IncludeIdentity bool `mapstructure:"include_identity"`
 }
 
 // Validate 驗證安全性相關的設定組合，避免啟動後降級為不安全模式。
@@ -176,6 +183,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Authorization.ReloadIntervalSeconds < 0 {
 		return fmt.Errorf("authorization.reload_interval_seconds must not be negative")
+	}
+	if c.Authorization.Audit.IncludeIdentity && !c.Authorization.Audit.Enabled {
+		return fmt.Errorf("authorization.audit.include_identity requires authorization.audit.enabled")
 	}
 	return nil
 }
@@ -234,6 +244,8 @@ func LoadConfig() (*Config, error) {
 	_ = v.BindEnv("authorization.policy_file", "AUTHORIZATION_POLICY_FILE")
 	_ = v.BindEnv("authorization.policy_dir", "AUTHORIZATION_POLICY_DIR")
 	_ = v.BindEnv("authorization.reload_interval_seconds", "AUTHORIZATION_RELOAD_INTERVAL_SECONDS")
+	_ = v.BindEnv("authorization.audit.enabled", "AUTHORIZATION_AUDIT_ENABLED")
+	_ = v.BindEnv("authorization.audit.include_identity", "AUTHORIZATION_AUDIT_INCLUDE_IDENTITY")
 
 	// 設定預設值須在 ReadInConfig 之前，確保邏輯明確
 	v.SetDefault("app.port", 8080)
@@ -255,6 +267,8 @@ func LoadConfig() (*Config, error) {
 	v.SetDefault("operations.port", 8081)
 	v.SetDefault("authorization.enabled", true)
 	v.SetDefault("authorization.reload_interval_seconds", defaultAuthorizationReloadIntervalSeconds)
+	v.SetDefault("authorization.audit.enabled", false)
+	v.SetDefault("authorization.audit.include_identity", false)
 
 	// 嘗試讀取 config 檔案；找不到時允許只依賴 OS / K8s Env 繼續執行
 	if err := v.ReadInConfig(); err != nil {

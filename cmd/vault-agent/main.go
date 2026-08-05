@@ -146,15 +146,21 @@ func waitForBackgroundRunner(ctx context.Context, name string, done <-chan struc
 }
 
 func buildAuthorization(config configs.AuthorizationConfig) (application.AuthorizationOptions, *application.PolicyReloader, error) {
+	recorder := application.NewAuthorizationDecisionRecorder(application.AuthorizationAuditOptions{
+		Enabled:         config.Audit.Enabled,
+		IncludeIdentity: config.Audit.IncludeIdentity,
+	})
+	options := application.AuthorizationOptions{Recorder: recorder}
 	if !config.Enabled {
-		return application.AuthorizationOptions{}, nil, nil
+		return options, nil, nil
 	}
 	snapshot, err := domain.LoadPolicySnapshot(config.PolicyFile, config.PolicyDir)
 	if err != nil {
 		return application.AuthorizationOptions{}, nil, err
 	}
 	authorizer := domain.NewReloadablePolicyAuthorizer(snapshot)
-	options := application.AuthorizationOptions{Enabled: true, Authorizer: authorizer}
+	options.Enabled = true
+	options.Authorizer = authorizer
 	if config.ReloadIntervalSeconds == 0 {
 		return options, nil, nil
 	}

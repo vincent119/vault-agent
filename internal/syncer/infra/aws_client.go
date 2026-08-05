@@ -16,7 +16,11 @@ import (
 
 // AWSClient 實作 domain.SecretFetcher 介面，從 AWS Secrets Manager 讀取機密資料。
 type AWSClient struct {
-	sm *secretsmanager.Client
+	sm secretsManagerAPI
+}
+
+type secretsManagerAPI interface {
+	GetSecretValue(context.Context, *secretsmanager.GetSecretValueInput, ...func(*secretsmanager.Options)) (*secretsmanager.GetSecretValueOutput, error)
 }
 
 // NewAWSClient 建立一個 AWS Secrets Manager Client，Region 由環境變數或 config 決定。
@@ -35,17 +39,17 @@ func NewAWSClient(ctx context.Context, region string) (*AWSClient, error) {
 // FetchSecret 從 AWS Secrets Manager 讀取機密，secret 值通常為 JSON 格式。
 // 若 keys 為空則回傳解析後的所有 key-value pairs；否則僅回傳指定 keys。
 func (ac *AWSClient) FetchSecret(ctx context.Context, path string, keys []string) (map[string]string, error) {
-	zlogger.DebugContext(ctx, "aws fetching secret", zlogger.String("secret.path", path), zlogger.Int("secret.keys_count", len(keys)))
+	zlogger.DebugContext(ctx, "aws fetching secret", zlogger.Int("secret.keys_count", len(keys)))
 	out, err := ac.sm.GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{
 		SecretId: aws.String(path),
 	})
 	if err != nil {
-		zlogger.Warn("aws fetch secret failed", zlogger.String("secret.path", path), zlogger.Int("secret.keys_count", len(keys)), zlogger.Err(err))
-		return nil, fmt.Errorf("%w: %w", domain.ErrSecretFetchFailed, err)
+		zlogger.Warn("aws fetch secret failed", zlogger.String("error.category", "secret_fetch_failed"))
+		return nil, domain.ErrSecretFetchFailed
 	}
 	if out.SecretString == nil {
-		zlogger.Warn("aws secret not found", zlogger.String("secret.path", path))
-		return nil, fmt.Errorf("%w: path=%s", domain.ErrSecretNotFound, path)
+		zlogger.Warn("aws secret not found", zlogger.String("error.category", "secret_not_found"))
+		return nil, domain.ErrSecretNotFound
 	}
 
 	// 解析 JSON 格式的 SecretString
@@ -56,7 +60,7 @@ func (ac *AWSClient) FetchSecret(ctx context.Context, path string, keys []string
 	}
 
 	if len(keys) == 0 {
-		zlogger.DebugContext(ctx, "aws return all keys from secret", zlogger.String("secret.path", path), zlogger.Int("returned_keys_count", len(raw)))
+		zlogger.DebugContext(ctx, "aws return all keys from secret", zlogger.Int("returned_keys_count", len(raw)))
 		return raw, nil
 	}
 
@@ -64,10 +68,10 @@ func (ac *AWSClient) FetchSecret(ctx context.Context, path string, keys []string
 	for _, k := range keys {
 		v, ok := raw[k]
 		if !ok {
-			return nil, fmt.Errorf("%w: key=%s at path=%s", domain.ErrSecretNotFound, k, path)
+			return nil, domain.ErrSecretNotFound
 		}
 		result[k] = v
 	}
-	zlogger.DebugContext(ctx, "aws return requested keys from secret", zlogger.String("secret.path", path), zlogger.Int("returned_keys_count", len(result)))
+	zlogger.DebugContext(ctx, "aws return requested keys from secret", zlogger.Int("returned_keys_count", len(result)))
 	return result, nil
 }

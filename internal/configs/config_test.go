@@ -59,6 +59,18 @@ func TestConfig_AuthorizationReloadInterval(t *testing.T) {
 	}
 }
 
+func TestConfig_AuthorizationAuditRequiresEnabledForIdentity(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.Authorization.Audit.IncludeIdentity = true
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("identity audit without audit enabled must be rejected")
+	}
+	cfg.Authorization.Audit.Enabled = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("enabled identity audit must be accepted: %v", err)
+	}
+}
+
 func TestLoadConfig_AuthorizationReloadIntervalDefaultAndEnvironment(t *testing.T) {
 	t.Run("default", func(t *testing.T) {
 		t.Chdir(t.TempDir())
@@ -84,6 +96,20 @@ func TestLoadConfig_AuthorizationReloadIntervalDefaultAndEnvironment(t *testing.
 			t.Fatalf("reload interval = %d, want 0", cfg.Authorization.ReloadIntervalSeconds)
 		}
 	})
+}
+
+func TestLoadConfig_AuthorizationAuditEnvironment(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("AUTHORIZATION_POLICY_FILE", "/etc/policy.yaml")
+	t.Setenv("AUTHORIZATION_AUDIT_ENABLED", "true")
+	t.Setenv("AUTHORIZATION_AUDIT_INCLUDE_IDENTITY", "true")
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig() error = %v", err)
+	}
+	if !cfg.Authorization.Audit.Enabled || !cfg.Authorization.Audit.IncludeIdentity {
+		t.Fatalf("authorization audit config = %+v, want both enabled", cfg.Authorization.Audit)
+	}
 }
 
 func TestConfig_InvalidAuthMode(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"vault-agent/internal/infra/metrics"
+	"vault-agent/internal/syncer/application"
 )
 
 const maxRequestBodyBytes = 1 << 20 // 1 MiB，防止惡意大 payload
@@ -74,10 +75,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	patch, err := h.mutator.Execute(ctx, review.Request)
 	if err != nil {
-		zlogger.ErrorContext(ctx, "mutate usecase failed",
-			zlogger.String("uid", string(review.Request.UID)),
-			zlogger.Err(err),
-		)
+		zlogger.ErrorContext(ctx, "mutate usecase failed", safeMutateErrorFields(err)...)
 		metrics.MutateRequestsTotal.WithLabelValues("error").Inc()
 		resp := &admissionv1.AdmissionResponse{
 			UID:     review.Request.UID,
@@ -92,6 +90,10 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	metrics.MutateRequestsTotal.WithLabelValues("success").Inc()
 	writeAdmissionReview(w, review.TypeMeta, buildAdmissionResponse(review.Request.UID, patch))
+}
+
+func safeMutateErrorFields(err error) []zlogger.Field {
+	return []zlogger.Field{zlogger.String("error.category", application.SafeErrorCategory(err))}
 }
 
 func validateAdmissionReview(review *admissionv1.AdmissionReview) error {

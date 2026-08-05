@@ -63,6 +63,12 @@ var (
 		Name: "vault_agent_policy_last_reload_success_unixtime",
 		Help: "Unix timestamp of the last successfully published workload policy",
 	})
+
+	// AuthorizationDecisionsTotal 依固定低基數維度記錄 workload authorization 結果。
+	AuthorizationDecisionsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "vault_agent_authorization_decisions_total",
+		Help: "Total number of workload authorization decisions",
+	}, []string{"surface", "decision", "reason", "backend"})
 )
 
 // InitMetrics 預先初始化所有已知 label 組合，確保指標在首次請求前即出現於 /metrics。
@@ -77,6 +83,20 @@ func InitMetrics() {
 
 	for _, result := range []string{"success", "unchanged", "failure"} {
 		PolicyReloadTotal.WithLabelValues(result).Add(0)
+	}
+
+	pairs := [][2]string{
+		{"allow", "matched"},
+		{"deny", "no_matching_rule"},
+		{"deny", "not_initialized"},
+		{"bypass", "disabled"},
+	}
+	for _, surface := range []string{"webhook", "sync"} {
+		for _, pair := range pairs {
+			for _, backend := range []string{"vault", "aws", "unknown"} {
+				AuthorizationDecisionsTotal.WithLabelValues(surface, pair[0], pair[1], backend).Add(0)
+			}
+		}
 	}
 }
 

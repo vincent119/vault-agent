@@ -141,3 +141,5 @@ spec:
 authorization 啟用時，annotation 只代表機密引用要求，不代表已獲授權。vault-agent 會依 namespace、Pod ServiceAccount、backend、path 與 keys 判斷；未匹配規則時在外部 fetch 前拒絕。
 
 大量 namespace 可使用 `namespace_globs` 搭配 `path_prefix_templates`，例如 `teams/{{namespace}}/`。單檔與目錄規則格式相同，完整範例見 `configs/policy.sample.yaml`。
+
+授權決策 metrics 只使用固定的 surface、decision、reason、backend，不會記錄本頁 annotations 的 path 或 keys。選配 audit 預設關閉；即使啟用，也不會記錄 path、keys、RuleID、Pod／Secret name、UID、credential 或 raw backend error。只有另外啟用 identity audit 時，才會加入 namespace，以及 Webhook 請求可取得的 ServiceAccount。

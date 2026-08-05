@@ -102,26 +102,25 @@ func isVaultPermissionDenied(err error) bool {
 // 若 keys 為空則回傳路徑下的全部 key-value pairs。
 // 當回應為 403 且使用 Kubernetes auth 時，會自動重新認證後重試一次。
 func (vc *VaultClient) FetchSecret(ctx context.Context, path string, keys []string) (map[string]string, error) {
-	zlogger.Debug("fetching secret from vault", zlogger.String("vault.mount_path", vc.mountPath), zlogger.String("secret.path", path), zlogger.Int("secret.keys_count", len(keys)))
+	zlogger.Debug("fetching secret from vault", zlogger.Int("secret.keys_count", len(keys)))
 	secret, err := vc.client.KVv2(vc.mountPath).Get(ctx, path)
 	if err != nil && vc.k8sAuth != nil && isVaultPermissionDenied(err) {
 		zlogger.WarnContext(ctx, "vault token expired or permission denied, re-authenticating",
-			zlogger.String("secret.path", path),
-			zlogger.Err(err),
+			zlogger.String("error.category", "vault_authentication_failed"),
 		)
 		if reAuthErr := vc.reAuthenticate(ctx); reAuthErr != nil {
-			zlogger.ErrorContext(ctx, "vault re-authentication failed", zlogger.Err(reAuthErr))
+			zlogger.ErrorContext(ctx, "vault re-authentication failed", zlogger.String("error.category", "secret_fetch_failed"))
 		} else {
 			secret, err = vc.client.KVv2(vc.mountPath).Get(ctx, path)
 		}
 	}
 	if err != nil {
-		zlogger.Warn("vault fetch secret failed", zlogger.String("vault.mount_path", vc.mountPath), zlogger.String("secret.path", path), zlogger.Int("secret.keys_count", len(keys)), zlogger.Err(err))
-		return nil, fmt.Errorf("%w: %w", domain.ErrSecretFetchFailed, err)
+		zlogger.Warn("vault fetch secret failed", zlogger.String("error.category", "secret_fetch_failed"))
+		return nil, domain.ErrSecretFetchFailed
 	}
 	if secret == nil || secret.Data == nil {
-		zlogger.Warn("vault secret not found", zlogger.String("vault.mount_path", vc.mountPath), zlogger.String("secret.path", path))
-		return nil, fmt.Errorf("%w: path=%s", domain.ErrSecretNotFound, path)
+		zlogger.Warn("vault secret not found", zlogger.String("error.category", "secret_not_found"))
+		return nil, domain.ErrSecretNotFound
 	}
 
 	result := make(map[string]string)
@@ -138,15 +137,15 @@ func (vc *VaultClient) FetchSecret(ctx context.Context, path string, keys []stri
 	for _, k := range keys {
 		v, ok := secret.Data[k]
 		if !ok {
-			return nil, fmt.Errorf("%w: key=%s at path=%s", domain.ErrSecretNotFound, k, path)
+			return nil, domain.ErrSecretNotFound
 		}
 		s, ok := v.(string)
 		if !ok {
-			return nil, fmt.Errorf("unexpected type for key %s", k)
+			return nil, domain.ErrSecretFetchFailed
 		}
 		result[k] = s
 	}
 
-	zlogger.Debug("fetch secret succeeded", zlogger.String("secret.path", path), zlogger.Int("result_keys", len(result)))
+	zlogger.Debug("fetch secret succeeded", zlogger.Int("result_keys", len(result)))
 	return result, nil
 }

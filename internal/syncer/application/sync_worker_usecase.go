@@ -95,7 +95,7 @@ func (uc *SyncWorkerUseCase) syncOnce(ctx context.Context) {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return
 		}
-		zlogger.ErrorContext(ctx, "list secrets failed", zlogger.Err(err))
+		zlogger.ErrorContext(ctx, "list secrets failed", zlogger.String("error.category", "operation_failed"))
 		return
 	}
 
@@ -109,11 +109,7 @@ func (uc *SyncWorkerUseCase) syncOnce(ctx context.Context) {
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return
 			}
-			zlogger.ErrorContext(ctx, "sync secret failed",
-				zlogger.String("namespace", s.Namespace),
-				zlogger.String("name", s.Name),
-				zlogger.Err(err),
-			)
+			zlogger.ErrorContext(ctx, "sync secret failed", zlogger.String("error.category", SafeErrorCategory(err)))
 			if ctx.Err() != nil {
 				return
 			}
@@ -126,27 +122,42 @@ func (uc *SyncWorkerUseCase) syncSecret(ctx context.Context, secret *corev1.Secr
 	zlogger.DebugContext(ctx, "evaluating secret", zlogger.String("namespace", secret.Namespace), zlogger.String("name", secret.Name))
 	ref, err := domain.ParseSecretRef(secret.Annotations)
 	if err != nil {
-		return fmt.Errorf("parse secret ref: %w", err)
+		return ErrInvalidSecretReference
 	}
 	if ref == nil {
 		return nil
 	}
+	observation := AuthorizationObservation{
+		Surface:   AuthorizationSurfaceSync,
+		Backend:   ref.Backend,
+		Namespace: secret.Namespace,
+	}
 	if uc.authorization.Enabled {
 		if uc.authorization.Authorizer == nil {
-			return fmt.Errorf("workload authorization is not initialized")
+			observation.Decision = AuthorizationDecisionDeny
+			observation.Reason = AuthorizationReasonNotInitialized
+			recordAuthorization(ctx, uc.authorization, observation)
+			return ErrAuthorizationNotInitialized
 		}
 		decision := uc.authorization.Authorizer.AuthorizeSync(secret.Namespace, *ref)
 		if !decision.Allowed {
-			return fmt.Errorf("workload is not authorized to sync the requested secret: %s", decision.Reason)
+			observation.Decision = AuthorizationDecisionDeny
+			observation.Reason = AuthorizationReasonNoMatchingRule
+			recordAuthorization(ctx, uc.authorization, observation)
+			return ErrAuthorizationDenied
 		}
+		observation.Decision = AuthorizationDecisionAllow
+		observation.Reason = AuthorizationReasonMatched
+	} else {
+		observation.Decision = AuthorizationDecisionBypass
+		observation.Reason = AuthorizationReasonDisabled
 	}
+	recordAuthorization(ctx, uc.authorization, observation)
 
 	fetcher, ok := uc.fetchers[ref.Backend]
 	if !ok {
 		zlogger.WarnContext(ctx, "unknown backend, skipping secret",
-			zlogger.String("backend", ref.Backend),
-			zlogger.String("namespace", secret.Namespace),
-			zlogger.String("name", secret.Name),
+			zlogger.String("backend", normalizeAuthorizationBackend(ref.Backend)),
 		)
 		return nil
 	}
@@ -158,7 +169,13 @@ func (uc *SyncWorkerUseCase) syncSecret(ctx context.Context, secret *corev1.Secr
 		if !errors.Is(ctx.Err(), context.Canceled) {
 			metrics.SyncErrorsTotal.WithLabelValues(ref.Backend).Inc()
 		}
-		return fetchErr
+		if errors.Is(fetchErr, context.Canceled) || errors.Is(fetchErr, context.DeadlineExceeded) {
+			return fetchErr
+		}
+		if errors.Is(fetchErr, domain.ErrSecretNotFound) {
+			return domain.ErrSecretNotFound
+		}
+		return domain.ErrSecretFetchFailed
 	}
 
 	// 遠端成功回傳的資料是受管 Secret.Data 的完整快照，
