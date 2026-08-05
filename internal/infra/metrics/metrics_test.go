@@ -155,3 +155,19 @@ func TestRecordInitialPolicyGeneration(t *testing.T) {
 		t.Fatalf("policy last reload success series = %d, want 1", count)
 	}
 }
+
+func TestInitMetrics_InitializesFixedSecretFetchSeries(t *testing.T) {
+	InitMetrics()
+	want := map[string]int{
+		"vault_agent_secret_fetch_requests_total": 12,
+		"vault_agent_secret_fetch_retries_total":  2,
+		"vault_agent_secret_fetch_shared_total":   2,
+		"vault_agent_secret_fetch_inflight":       2,
+		"vault_agent_secret_fetch_queue_depth":    2,
+	}
+	for name, count := range want {
+		if got := gatherMetricFamily(t, name); got != count {
+			t.Fatalf("metric %q series = %d, want %d", name, got, count)
+		}
+	}
+}

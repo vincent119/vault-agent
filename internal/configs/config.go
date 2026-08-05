@@ -3,12 +3,22 @@ package configs
 
 import (
 	"fmt"
+	"math"
 	"strings"
+	"time"
 
 	"github.com/spf13/viper"
 )
 
-const defaultAuthorizationReloadIntervalSeconds = 30
+const (
+	defaultAuthorizationReloadIntervalSeconds    = 30
+	defaultSecretFetchTimeoutSeconds             = 4
+	defaultSecretFetchMaxAttempts                = 3
+	defaultSecretFetchInitialBackoffMilliseconds = 100
+	defaultSecretFetchMaxBackoffMilliseconds     = 800
+	defaultSecretFetchMaxConcurrentRequests      = 16
+	defaultSecretFetchMaxQueuedRequests          = 32
+)
 
 // Config 包含所有系統設定。
 // 優先順序：OS Env > config.yaml > 預設值
@@ -25,6 +35,7 @@ type Config struct {
 	Webhook       WebhookConfig       `mapstructure:"webhook"`
 	Operations    OperationsConfig    `mapstructure:"operations"`
 	Authorization AuthorizationConfig `mapstructure:"authorization"`
+	SecretFetch   SecretFetchConfig   `mapstructure:"secret_fetch"`
 }
 
 type AppConfig struct {
@@ -67,6 +78,16 @@ type VaultConfig struct {
 
 type AWSConfig struct {
 	Region string `mapstructure:"region"`
+}
+
+// SecretFetchConfig 定義外部機密讀取的總預算、重試與隔離容量。
+type SecretFetchConfig struct {
+	TimeoutSeconds             int `mapstructure:"timeout_seconds"`
+	MaxAttempts                int `mapstructure:"max_attempts"`
+	InitialBackoffMilliseconds int `mapstructure:"initial_backoff_milliseconds"`
+	MaxBackoffMilliseconds     int `mapstructure:"max_backoff_milliseconds"`
+	MaxConcurrentRequests      int `mapstructure:"max_concurrent_requests"`
+	MaxQueuedRequests          int `mapstructure:"max_queued_requests"`
 }
 
 // K8sConfig 與 Kubernetes 相關的設定
@@ -187,6 +208,34 @@ func (c *Config) Validate() error {
 	if c.Authorization.Audit.IncludeIdentity && !c.Authorization.Audit.Enabled {
 		return fmt.Errorf("authorization.audit.include_identity requires authorization.audit.enabled")
 	}
+	if c.SecretFetch.TimeoutSeconds <= 0 {
+		return fmt.Errorf("secret_fetch.timeout_seconds must be greater than zero")
+	}
+	if c.SecretFetch.MaxAttempts <= 0 {
+		return fmt.Errorf("secret_fetch.max_attempts must be greater than zero")
+	}
+	if c.SecretFetch.InitialBackoffMilliseconds <= 0 {
+		return fmt.Errorf("secret_fetch.initial_backoff_milliseconds must be greater than zero")
+	}
+	if c.SecretFetch.MaxBackoffMilliseconds <= 0 {
+		return fmt.Errorf("secret_fetch.max_backoff_milliseconds must be greater than zero")
+	}
+	if c.SecretFetch.InitialBackoffMilliseconds > c.SecretFetch.MaxBackoffMilliseconds {
+		return fmt.Errorf("secret_fetch.initial_backoff_milliseconds must not exceed max_backoff_milliseconds")
+	}
+	if c.SecretFetch.MaxConcurrentRequests <= 0 {
+		return fmt.Errorf("secret_fetch.max_concurrent_requests must be greater than zero")
+	}
+	if c.SecretFetch.MaxQueuedRequests < 0 {
+		return fmt.Errorf("secret_fetch.max_queued_requests must not be negative")
+	}
+	if int64(c.SecretFetch.TimeoutSeconds) > math.MaxInt64/int64(time.Second) {
+		return fmt.Errorf("secret_fetch.timeout_seconds exceeds supported duration")
+	}
+	if int64(c.SecretFetch.InitialBackoffMilliseconds) > math.MaxInt64/int64(time.Millisecond) ||
+		int64(c.SecretFetch.MaxBackoffMilliseconds) > math.MaxInt64/int64(time.Millisecond) {
+		return fmt.Errorf("secret_fetch backoff exceeds supported duration")
+	}
 	return nil
 }
 
@@ -246,6 +295,12 @@ func LoadConfig() (*Config, error) {
 	_ = v.BindEnv("authorization.reload_interval_seconds", "AUTHORIZATION_RELOAD_INTERVAL_SECONDS")
 	_ = v.BindEnv("authorization.audit.enabled", "AUTHORIZATION_AUDIT_ENABLED")
 	_ = v.BindEnv("authorization.audit.include_identity", "AUTHORIZATION_AUDIT_INCLUDE_IDENTITY")
+	_ = v.BindEnv("secret_fetch.timeout_seconds", "SECRET_FETCH_TIMEOUT_SECONDS")
+	_ = v.BindEnv("secret_fetch.max_attempts", "SECRET_FETCH_MAX_ATTEMPTS")
+	_ = v.BindEnv("secret_fetch.initial_backoff_milliseconds", "SECRET_FETCH_INITIAL_BACKOFF_MILLISECONDS")
+	_ = v.BindEnv("secret_fetch.max_backoff_milliseconds", "SECRET_FETCH_MAX_BACKOFF_MILLISECONDS")
+	_ = v.BindEnv("secret_fetch.max_concurrent_requests", "SECRET_FETCH_MAX_CONCURRENT_REQUESTS")
+	_ = v.BindEnv("secret_fetch.max_queued_requests", "SECRET_FETCH_MAX_QUEUED_REQUESTS")
 
 	// 設定預設值須在 ReadInConfig 之前，確保邏輯明確
 	v.SetDefault("app.port", 8080)
@@ -269,6 +324,12 @@ func LoadConfig() (*Config, error) {
 	v.SetDefault("authorization.reload_interval_seconds", defaultAuthorizationReloadIntervalSeconds)
 	v.SetDefault("authorization.audit.enabled", false)
 	v.SetDefault("authorization.audit.include_identity", false)
+	v.SetDefault("secret_fetch.timeout_seconds", defaultSecretFetchTimeoutSeconds)
+	v.SetDefault("secret_fetch.max_attempts", defaultSecretFetchMaxAttempts)
+	v.SetDefault("secret_fetch.initial_backoff_milliseconds", defaultSecretFetchInitialBackoffMilliseconds)
+	v.SetDefault("secret_fetch.max_backoff_milliseconds", defaultSecretFetchMaxBackoffMilliseconds)
+	v.SetDefault("secret_fetch.max_concurrent_requests", defaultSecretFetchMaxConcurrentRequests)
+	v.SetDefault("secret_fetch.max_queued_requests", defaultSecretFetchMaxQueuedRequests)
 
 	// 嘗試讀取 config 檔案；找不到時允許只依賴 OS / K8s Env 繼續執行
 	if err := v.ReadInConfig(); err != nil {

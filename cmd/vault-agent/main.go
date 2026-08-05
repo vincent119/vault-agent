@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,6 +39,40 @@ type backgroundRunner interface {
 
 type readinessState struct {
 	ready atomic.Bool
+}
+
+type fetchShutdowner interface {
+	Shutdown()
+}
+
+type fetchLifecycle struct {
+	once     sync.Once
+	fetchers []fetchShutdowner
+}
+
+func (l *fetchLifecycle) add(fetcher fetchShutdowner) {
+	if fetcher != nil {
+		l.fetchers = append(l.fetchers, fetcher)
+	}
+}
+
+func (l *fetchLifecycle) shutdown() {
+	l.once.Do(func() {
+		for _, fetcher := range l.fetchers {
+			fetcher.Shutdown()
+		}
+	})
+}
+
+func secretFetchResilienceOptions(config configs.SecretFetchConfig) infra.ResilienceOptions {
+	return infra.ResilienceOptions{
+		Timeout:               time.Duration(config.TimeoutSeconds) * time.Second,
+		MaxAttempts:           config.MaxAttempts,
+		InitialBackoff:        time.Duration(config.InitialBackoffMilliseconds) * time.Millisecond,
+		MaxBackoff:            time.Duration(config.MaxBackoffMilliseconds) * time.Millisecond,
+		MaxConcurrentRequests: config.MaxConcurrentRequests,
+		MaxQueuedRequests:     config.MaxQueuedRequests,
+	}
 }
 
 func newReadinessState() *readinessState {
@@ -205,11 +240,14 @@ func runServer() {
 		zlogger.Bool("k8s.kubeconfig.provided", cfg.K8s.Kubeconfig != ""),
 		zlogger.String("k8s.namespace", cfg.K8s.Namespace),
 		zlogger.Int("sync.interval_seconds", cfg.Sync.IntervalSeconds),
-		zlogger.String("vault.address", cfg.Vault.Address),
 		zlogger.String("vault.mount_path", cfg.Vault.MountPath),
 		zlogger.Bool("vault.token.provided", cfg.Vault.Token != ""),
 		zlogger.Bool("vault.k8s_auth.provided", cfg.Vault.AuthK8sPath != "" && cfg.Vault.AuthK8sRole != ""),
 		zlogger.String("aws.region", cfg.AWS.Region),
+		zlogger.Int("secret_fetch.timeout_seconds", cfg.SecretFetch.TimeoutSeconds),
+		zlogger.Int("secret_fetch.max_attempts", cfg.SecretFetch.MaxAttempts),
+		zlogger.Int("secret_fetch.max_concurrent_requests", cfg.SecretFetch.MaxConcurrentRequests),
+		zlogger.Int("secret_fetch.max_queued_requests", cfg.SecretFetch.MaxQueuedRequests),
 	)
 
 	// 3. OTLP Tracing（僅在 telemetry.enabled 時）
@@ -246,20 +284,32 @@ func runServer() {
 
 	// 5. 機密來源 Fetchers
 	fetchers := make(map[string]domain.SecretFetcher)
+	fetchLifecycle := &fetchLifecycle{}
+	resilienceOptions := secretFetchResilienceOptions(cfg.SecretFetch)
 	if cfg.Vault.Token != "" {
 		log.Info("vault backend enabled (token auth)")
 		vaultClient, err := infra.NewVaultClient(cfg.Vault.Address, cfg.Vault.Token, cfg.Vault.MountPath)
 		if err != nil {
 			log.Fatal("init vault client failed", zap.Error(err))
 		}
-		fetchers["vault"] = vaultClient
+		resilient, err := infra.NewResilientSecretFetcher("vault", vaultClient, resilienceOptions)
+		if err != nil {
+			log.Fatal("init vault resilience failed", zap.Error(err))
+		}
+		fetchLifecycle.add(resilient)
+		fetchers["vault"] = resilient
 	} else if cfg.Vault.AuthK8sPath != "" && cfg.Vault.AuthK8sRole != "" {
-		log.Info("vault backend enabled (kubernetes auth)", zap.String("vault.auth_k8s_path", cfg.Vault.AuthK8sPath), zap.String("vault.auth_k8s_role", cfg.Vault.AuthK8sRole))
+		log.Info("vault backend enabled (kubernetes auth)")
 		vaultClient, err := infra.NewVaultClientWithK8sAuth(context.Background(), cfg.Vault.Address, cfg.Vault.MountPath, cfg.Vault.AuthK8sPath, cfg.Vault.AuthK8sRole)
 		if err != nil {
 			log.Fatal("init vault client failed", zap.Error(err))
 		}
-		fetchers["vault"] = vaultClient
+		resilient, err := infra.NewResilientSecretFetcher("vault", vaultClient, resilienceOptions)
+		if err != nil {
+			log.Fatal("init vault resilience failed", zap.Error(err))
+		}
+		fetchLifecycle.add(resilient)
+		fetchers["vault"] = resilient
 	} else {
 		log.Warn("vault not configured (no token nor k8s auth), backend vault will be unavailable for mutate/sync")
 	}
@@ -269,7 +319,12 @@ func runServer() {
 	if err != nil {
 		log.Fatal("init aws client failed", zap.Error(err))
 	}
-	fetchers["aws"] = awsClient
+	resilientAWS, err := infra.NewResilientSecretFetcher("aws", awsClient, resilienceOptions)
+	if err != nil {
+		log.Fatal("init aws resilience failed", zap.Error(err))
+	}
+	fetchLifecycle.add(resilientAWS)
+	fetchers["aws"] = resilientAWS
 
 	// 6. Application 層
 	metrics.InitMetrics()
@@ -406,6 +461,11 @@ func runServer() {
 			return err
 		}
 		return operationsServer.Shutdown(ctx)
+	}))
+	opts = append(opts, graceful.WithCleanup(func(context.Context) error {
+		log.Info("canceling external secret fetch operations")
+		fetchLifecycle.shutdown()
+		return nil
 	}))
 
 	if err := graceful.Run(task, opts...); err != nil {

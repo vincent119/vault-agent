@@ -20,6 +20,10 @@ Deployment 透過環境變數注入設定（例如 `APP_ENV`、`APP_PORT`、`K8S
 
 > 建議：敏感資訊（Vault token、AWS credentials、metrics basic auth 等）一律放 Secret；非敏感設定放 ConfigMap 或直接在 Deployment env 設定。
 
+Base Deployment明確設定六個`SECRET_FETCH_*`環境變數。預設4秒是單一logical fetch的完整預算，低於Admission webhook的5秒`timeoutSeconds`，保留response encoding與network回傳時間。若overlay調整Webhook timeout，必須同時檢查fetch總預算，避免backend工作超過caller可等待時間。
+
+`MAX_CONCURRENT_REQUESTS=16`與`MAX_QUEUED_REQUESTS=32`會分別套用到Vault及AWS，不是兩個backend共用。Queue滿時新unique fetch會fail fast；相同in-flight讀取的followers不占queue。調高容量前應先觀察backend quota、Pod CPU／memory與下列metrics，不得以Pod annotation讓workload自行覆寫容量。
+
 ## Startup readiness
 
 Process 啟動後，`/readyz` 初始回傳 `503`。Application 先載入並驗證 Webhook TLS certificate/key pair，再依序 bind Webhook 與 operations listeners；兩個 listeners 都成功後才將 `/readyz` 切換為 `200`。若 operations listener bind 失敗，application 會關閉已取得的 Webhook listener並退出，不保留半啟動socket。
@@ -75,6 +79,8 @@ Base Deployment 使用以下固定時間軸：
 
 preStop 使用 Kubernetes 原生 sleep action，不使用 `exec` 或 shell，因為 production container 是 Chainguard static image。5 秒只提供 bounded propagation window，不代表所有 ingress、load balancer 或 CNI 都能保證在期限內完成更新。
 
+Application收到termination signal後會先取消external Secret fetch lifecycle，再關閉HTTP servers並等待背景Worker。Active call、queue wait、retry backoff、Vault re-auth與shared in-flight operation都會收到context cancellation；這不會建立或保留Secret cache。
+
 部署前先驗證本地 Kustomize render：
 
 ```bash
@@ -117,6 +123,23 @@ sum by (gate, decision, reason) (
 ```
 
 `caller_authentication`拒絕增加但`admission_contract`沒有對應流量時，請先檢查control plane credential與Webhook authentication設定。`admission_contract`拒絕增加時，再檢查送入的AdmissionReview契約。監控或log pipeline不得補入principal、token、certificate、Authorization header、Admission UID、namespace、request body或secret metadata。
+
+External Secret fetch使用固定低基數metrics：
+
+```promql
+sum by (backend, result) (
+  rate(vault_agent_secret_fetch_requests_total[5m])
+)
+
+sum by (backend) (
+  rate(vault_agent_secret_fetch_retries_total[5m])
+)
+
+vault_agent_secret_fetch_inflight
+vault_agent_secret_fetch_queue_depth
+```
+
+`requests_total`只有`vault|aws`與`success|not_found|failed|timeout|canceled|overloaded`共12組series。`shared_total`表示加入既有in-flight operation的caller數；既有`secret_fetch_duration_seconds`包含queue、backoff與shared等待時間。Metric、log與trace不得補入path、keys、Secret value、ARN、Vault URL、credential、raw backend error或flight digest。
 
 8. 依上方兩階段程序確認2個ready endpoints，再把failure policy切為`Fail`。
 9. 完成合法與拒絕案例後才啟用 Webhook；平台無法提供 caller credential 時維持 disabled，不得退回匿名模式。

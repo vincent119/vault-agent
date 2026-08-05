@@ -8,7 +8,78 @@ func validTestConfig() Config {
 		Webhook:       WebhookConfig{Port: 8443, AuthMode: "bearer", BearerTokenFile: "/run/secrets/token"},
 		Operations:    OperationsConfig{Port: 8081},
 		Authorization: AuthorizationConfig{Enabled: true, PolicyFile: "/etc/policy.yaml"},
+		SecretFetch: SecretFetchConfig{
+			TimeoutSeconds:             defaultSecretFetchTimeoutSeconds,
+			MaxAttempts:                defaultSecretFetchMaxAttempts,
+			InitialBackoffMilliseconds: defaultSecretFetchInitialBackoffMilliseconds,
+			MaxBackoffMilliseconds:     defaultSecretFetchMaxBackoffMilliseconds,
+			MaxConcurrentRequests:      defaultSecretFetchMaxConcurrentRequests,
+			MaxQueuedRequests:          defaultSecretFetchMaxQueuedRequests,
+		},
 	}
+}
+
+func TestConfig_SecretFetchValidation(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*SecretFetchConfig)
+	}{
+		{name: "zero timeout", mutate: func(c *SecretFetchConfig) { c.TimeoutSeconds = 0 }},
+		{name: "zero attempts", mutate: func(c *SecretFetchConfig) { c.MaxAttempts = 0 }},
+		{name: "zero initial backoff", mutate: func(c *SecretFetchConfig) { c.InitialBackoffMilliseconds = 0 }},
+		{name: "initial exceeds maximum", mutate: func(c *SecretFetchConfig) { c.InitialBackoffMilliseconds = c.MaxBackoffMilliseconds + 1 }},
+		{name: "zero concurrency", mutate: func(c *SecretFetchConfig) { c.MaxConcurrentRequests = 0 }},
+		{name: "negative queue", mutate: func(c *SecretFetchConfig) { c.MaxQueuedRequests = -1 }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			tt.mutate(&cfg.SecretFetch)
+			if err := cfg.Validate(); err == nil {
+				t.Fatal("invalid secret fetch config must be rejected")
+			}
+		})
+	}
+
+	cfg := validTestConfig()
+	cfg.SecretFetch.MaxQueuedRequests = 0
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("zero queue capacity must be accepted: %v", err)
+	}
+}
+
+func TestLoadConfig_SecretFetchDefaultsAndEnvironment(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		t.Setenv("AUTHORIZATION_POLICY_FILE", "/etc/policy.yaml")
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig() error = %v", err)
+		}
+		want := SecretFetchConfig{4, 3, 100, 800, 16, 32}
+		if cfg.SecretFetch != want {
+			t.Fatalf("secret fetch defaults = %+v, want %+v", cfg.SecretFetch, want)
+		}
+	})
+
+	t.Run("environment", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		t.Setenv("AUTHORIZATION_POLICY_FILE", "/etc/policy.yaml")
+		t.Setenv("SECRET_FETCH_TIMEOUT_SECONDS", "7")
+		t.Setenv("SECRET_FETCH_MAX_ATTEMPTS", "2")
+		t.Setenv("SECRET_FETCH_INITIAL_BACKOFF_MILLISECONDS", "25")
+		t.Setenv("SECRET_FETCH_MAX_BACKOFF_MILLISECONDS", "200")
+		t.Setenv("SECRET_FETCH_MAX_CONCURRENT_REQUESTS", "8")
+		t.Setenv("SECRET_FETCH_MAX_QUEUED_REQUESTS", "0")
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig() error = %v", err)
+		}
+		want := SecretFetchConfig{7, 2, 25, 200, 8, 0}
+		if cfg.SecretFetch != want {
+			t.Fatalf("secret fetch environment config = %+v, want %+v", cfg.SecretFetch, want)
+		}
+	})
 }
 
 func TestConfig_ProductionWebhookAuthRequired(t *testing.T) {

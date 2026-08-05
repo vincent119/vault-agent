@@ -44,6 +44,7 @@ Vault-Agent 是一個 Kubernetes 同步控制器，提供：
 - **Mutating Webhook**：`POST /mutate` 解析 AdmissionReview v1，回傳 JSON Patch 注入 Pod env
 - **背景同步 Worker**：定期掃描 Kubernetes Secret 並從 Vault / AWS Secrets Manager 回寫更新
 - **可觀測性**：`/metrics`、可選 tracing、結構化日誌（zlogger）
+- **外部讀取韌性**：Vault／AWS獨立bulkhead、有界queue、有限retry與in-flight合併
 
 ---
 
@@ -105,6 +106,7 @@ Webhook 只會處理符合 `objectSelector` 的 Pod（見 `deployments/kustomize
   - **非空**：使用指定 kubeconfig 路徑
 - **`telemetry.enabled`**：tracing 開關
 - **`metrics.enabled`** / **`metrics.basic_auth`**：metrics 開關與 Basic Auth
+- **`secret_fetch`**：單一總逾時、最大attempts、backoff及每個backend的active／queue容量
 
 ---
 
@@ -181,5 +183,7 @@ kubectl apply -k deployments/kustomize/base
 Webhook 機密讀取依序執行 caller authentication、AdmissionReview validation 與選配的 workload authorization。`authorization.enabled` 預設為 `true`；policy 可由單一 `policy_file` 或多檔 `policy_dir` 載入。RBAC 僅應透過受管 namespace 的 RoleBinding 授予 Secret `list/update`。
 
 Delivery security gate使用獨立的`vault_agent_admission_security_decisions_total{gate,decision,reason}`觀測caller authentication與Admission contract。Metric固定只有14組series，不包含認證模式、principal、token、certificate、Admission UID、namespace或request body。Caller authentication拒絕不會進入Admission contract；contract拒絕不會進入workload authorization或外部機密fetch。
+
+外部Secret讀取在每個caller完成workload authorization後才進入韌性層。Vault與AWS各自擁有active及queue容量，只對明確暫時性的冪等讀取執行有限retry。相同backend、path與keys只共享進行中的operation；完成後不保存結果cache，後續讀取會重新存取backend，避免延長已撤銷值的生命週期。觀測使用`vault_agent_secret_fetch_requests_total`、`secret_fetch_retries_total`、`secret_fetch_shared_total`、`secret_fetch_inflight`與`secret_fetch_queue_depth`，labels不包含Secret metadata或workload identity。
 
 此metric與`vault_agent_authorization_decisions_total`責任不同：前者表示request是否通過Webhook delivery安全契約，後者表示已驗證workload是否獲准讀取指定backend resource。

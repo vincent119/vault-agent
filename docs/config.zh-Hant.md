@@ -64,6 +64,21 @@ Vault KV v2 設定與認證（二擇一）：
 
 - `sync.interval_seconds`：Sync Worker 週期秒數（預設 60）
 
+### `secret_fetch`
+
+- `secret_fetch.timeout_seconds`：單一 logical fetch 的總預算，預設 `4` 秒；涵蓋 bulkhead queue、retry backoff、Vault Kubernetes re-auth 與所有 attempts
+- `secret_fetch.max_attempts`：一般 adapter 最大嘗試次數，預設 `3`，包含第一次讀取；設為 `1` 時不執行一般 retry
+- `secret_fetch.initial_backoff_milliseconds`：第一次 retry 的 backoff 上限，預設 `100` 毫秒
+- `secret_fetch.max_backoff_milliseconds`：指數退避上限，預設 `800` 毫秒，必須大於等於 initial backoff
+- `secret_fetch.max_concurrent_requests`：每個 backend 的 active operation 上限，預設 `16`
+- `secret_fetch.max_queued_requests`：每個 backend 的排隊上限，預設 `32`；設為 `0` 時 active 滿即 fail fast
+
+對應環境變數為 `SECRET_FETCH_TIMEOUT_SECONDS`、`SECRET_FETCH_MAX_ATTEMPTS`、`SECRET_FETCH_INITIAL_BACKOFF_MILLISECONDS`、`SECRET_FETCH_MAX_BACKOFF_MILLISECONDS`、`SECRET_FETCH_MAX_CONCURRENT_REQUESTS`、`SECRET_FETCH_MAX_QUEUED_REQUESTS`。Timeout、attempts、backoff與concurrency必須大於0；queue不得為負數，否則啟動時設定驗證失敗。
+
+Vault與AWS各自擁有獨立active及queue容量。一個backend飽和不會占用另一個backend的token。相同backend、path與canonical keys只會合併正在進行中的讀取；operation完成後立即移除，不會快取成功值或錯誤，因此後續讀取仍會重新存取外部backend。
+
+Vault與AWS SDK內層attempt固定為1，由resilient fetcher統一控制一般retry。Vault Kubernetes auth遇到403時最多執行一次收斂後的重新認證與一次Secret驗證讀取，所以一般adapter attempts上限為`max_attempts`，Vault Secret read requests最多為`max_attempts + 1`。只有typed/status-classified暫時性讀取失敗可重試；not found、認證／授權、invalid response與context取消不重試。
+
 ### `telemetry`
 
 - `telemetry.enabled`：開關

@@ -1,10 +1,22 @@
 package domain_test
 
 import (
+	"errors"
 	"testing"
 
 	"vault-agent/internal/syncer/domain"
 )
+
+func TestSecretFetchErrorsPreserveSafeClassification(t *testing.T) {
+	for _, err := range []error{domain.ErrSecretFetchRetryable, domain.ErrSecretFetchOverloaded} {
+		if !errors.Is(err, domain.ErrSecretFetchFailed) {
+			t.Fatalf("error %v must preserve secret fetch failure classification", err)
+		}
+	}
+	if errors.Is(domain.ErrSecretFetchOverloaded, domain.ErrSecretFetchRetryable) {
+		t.Fatal("overload must not be classified as retryable")
+	}
+}
 
 func TestParseSecretRef(t *testing.T) {
 	t.Parallel()

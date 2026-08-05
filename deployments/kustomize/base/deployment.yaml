@@ -107,6 +107,18 @@ spec:
               value: "false"
             - name: AUTHORIZATION_AUDIT_INCLUDE_IDENTITY
               value: "false"
+            - name: SECRET_FETCH_TIMEOUT_SECONDS
+              value: "4"
+            - name: SECRET_FETCH_MAX_ATTEMPTS
+              value: "3"
+            - name: SECRET_FETCH_INITIAL_BACKOFF_MILLISECONDS
+              value: "100"
+            - name: SECRET_FETCH_MAX_BACKOFF_MILLISECONDS
+              value: "800"
+            - name: SECRET_FETCH_MAX_CONCURRENT_REQUESTS
+              value: "16"
+            - name: SECRET_FETCH_MAX_QUEUED_REQUESTS
+              value: "32"
             - name: TLS_CERT_FILE
               value: "/etc/vault-agent/tls/tls.crt"
             - name: TLS_KEY_FILE
