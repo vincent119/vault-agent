@@ -100,6 +100,182 @@ func TestVaultClient_ClassifiesRetryableStatuses(t *testing.T) {
 	}
 }
 
+func TestNewVaultClient(t *testing.T) {
+	t.Run("default mount", func(t *testing.T) {
+		client, err := NewVaultClient("http://vault.test", "test-token", "")
+		if err != nil {
+			t.Fatalf("NewVaultClient() error = %v", err)
+		}
+		if client.mountPath != "secret" || client.client.Token() != "test-token" {
+			t.Fatalf("NewVaultClient() state = mount %q token %q", client.mountPath, client.client.Token())
+		}
+	})
+
+	t.Run("configured mount", func(t *testing.T) {
+		client, err := NewVaultClient("http://vault.test", "test-token", "kv")
+		if err != nil {
+			t.Fatalf("NewVaultClient() error = %v", err)
+		}
+		if client.mountPath != "kv" {
+			t.Fatalf("mount path = %q, want kv", client.mountPath)
+		}
+	})
+
+	t.Run("invalid address", func(t *testing.T) {
+		client, err := NewVaultClient("://invalid", "test-token", "secret")
+		if err == nil {
+			t.Fatal("NewVaultClient() error = nil, want invalid address error")
+		}
+		if client != nil {
+			t.Fatal("NewVaultClient() client must be nil after address failure")
+		}
+	})
+}
+
+func TestNewVaultClientWithK8sAuthFactory(t *testing.T) {
+	tests := []struct {
+		name          string
+		factory       *fakeVaultAuthFactory
+		mountPath     string
+		wantErr       bool
+		wantMountPath string
+	}{
+		{
+			name:    "factory failure",
+			factory: &fakeVaultAuthFactory{err: errors.New("factory failure")},
+			wantErr: true,
+		},
+		{
+			name: "login failure",
+			factory: &fakeVaultAuthFactory{authenticator: &fakeVaultAuthenticator{login: func(context.Context, *vault.Client) (*vault.Secret, error) {
+				return nil, errors.New("login failure")
+			}}},
+			wantErr: true,
+		},
+		{
+			name: "nil login response",
+			factory: &fakeVaultAuthFactory{authenticator: &fakeVaultAuthenticator{login: func(context.Context, *vault.Client) (*vault.Secret, error) {
+				return nil, nil
+			}}},
+			wantErr: true,
+		},
+		{
+			name: "login response without auth",
+			factory: &fakeVaultAuthFactory{authenticator: &fakeVaultAuthenticator{login: func(context.Context, *vault.Client) (*vault.Secret, error) {
+				return &vault.Secret{}, nil
+			}}},
+			wantErr: true,
+		},
+		{
+			name: "login response without token",
+			factory: &fakeVaultAuthFactory{authenticator: &fakeVaultAuthenticator{login: func(context.Context, *vault.Client) (*vault.Secret, error) {
+				return &vault.Secret{Auth: &vault.SecretAuth{}}, nil
+			}}},
+			wantErr: true,
+		},
+		{
+			name:          "success with default mount",
+			factory:       &fakeVaultAuthFactory{authenticator: &fakeVaultAuthenticator{}},
+			wantMountPath: "secret",
+		},
+		{
+			name:          "success with configured mount",
+			factory:       &fakeVaultAuthFactory{authenticator: &fakeVaultAuthenticator{}},
+			mountPath:     "kv",
+			wantMountPath: "kv",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, err := newVaultClientWithK8sAuthFactory(t.Context(), "http://vault.test", tt.mountPath, tt.factory)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("newVaultClientWithK8sAuthFactory() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if tt.wantErr {
+				if client != nil {
+					t.Fatal("client must be nil after Kubernetes authentication failure")
+				}
+				return
+			}
+			if client.mountPath != tt.wantMountPath || client.client.Token() != "new-token" || client.k8sAuthFactory != tt.factory {
+				t.Fatalf("client state = mount %q token %q", client.mountPath, client.client.Token())
+			}
+		})
+	}
+}
+
+type temporaryNetworkError struct{}
+
+func (temporaryNetworkError) Error() string   { return "temporary network failure" }
+func (temporaryNetworkError) Timeout() bool   { return true }
+func (temporaryNetworkError) Temporary() bool { return true }
+
+func TestClassifyVaultFetchError(t *testing.T) {
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	tests := []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want error
+	}{
+		{name: "context canceled", ctx: canceledCtx, err: errors.New("backend failure"), want: context.Canceled},
+		{name: "Vault not found sentinel", ctx: t.Context(), err: vault.ErrSecretNotFound, want: domain.ErrSecretNotFound},
+		{name: "network error", ctx: t.Context(), err: temporaryNetworkError{}, want: domain.ErrSecretFetchRetryable},
+		{name: "unknown error", ctx: t.Context(), err: errors.New("unknown"), want: domain.ErrSecretFetchFailed},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := classifyVaultFetchError(tt.ctx, tt.err); !errors.Is(got, tt.want) {
+				t.Fatalf("classifyVaultFetchError() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestVaultClient_FetchSecretValues(t *testing.T) {
+	const body = `{"data":{"data":{"username":"app","password":"secret","port":5432}}}`
+	tests := []struct {
+		name    string
+		keys    []string
+		want    map[string]string
+		wantErr error
+	}{
+		{name: "all string values", want: map[string]string{"username": "app", "password": "secret"}},
+		{name: "selected value", keys: []string{"password"}, want: map[string]string{"password": "secret"}},
+		{name: "missing value", keys: []string{"missing"}, wantErr: domain.ErrSecretNotFound},
+		{name: "non-string value", keys: []string{"port"}, wantErr: domain.ErrSecretFetchFailed},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newVaultTestClient(t, http.StatusOK, body)
+			got, err := client.FetchSecret(t.Context(), "team/app", tt.keys)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("FetchSecret() error = %v, want %v", err, tt.wantErr)
+			}
+			if len(got) != len(tt.want) {
+				t.Fatalf("FetchSecret() result length = %d, want %d", len(got), len(tt.want))
+			}
+			for key, wantValue := range tt.want {
+				if got[key] != wantValue {
+					t.Fatalf("FetchSecret()[%q] = %q, want %q", key, got[key], wantValue)
+				}
+			}
+		})
+	}
+}
+
+func TestVaultClient_FetchSecretMissingData(t *testing.T) {
+	client := newVaultTestClient(t, http.StatusOK, `{"data":null}`)
+	_, err := client.FetchSecret(t.Context(), "team/app", nil)
+	if !errors.Is(err, domain.ErrSecretNotFound) {
+		t.Fatalf("FetchSecret() error = %v, want secret not found", err)
+	}
+}
+
 func TestVaultClient_CoalescesConcurrentKubernetesReauthentication(t *testing.T) {
 	config := vault.DefaultConfig()
 	config.Address = "http://vault.test"

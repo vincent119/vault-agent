@@ -403,6 +403,34 @@ func TestWaitForSyncWorker_DeadlineExceeded(t *testing.T) {
 	}
 }
 
+func TestWaitForBackgroundRunner(t *testing.T) {
+	t.Run("nil channel", func(t *testing.T) {
+		if err := waitForBackgroundRunner(context.Background(), "policy reloader", nil); err == nil {
+			t.Fatal("waitForBackgroundRunner() error = nil, want error")
+		}
+	})
+
+	t.Run("completed", func(t *testing.T) {
+		done := make(chan struct{})
+		close(done)
+		if err := waitForBackgroundRunner(context.Background(), "policy reloader", done); err != nil {
+			t.Fatalf("waitForBackgroundRunner() error = %v", err)
+		}
+	})
+
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := waitForBackgroundRunner(ctx, "policy reloader", make(chan struct{}))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waitForBackgroundRunner() error = %v, want context.Canceled", err)
+		}
+		if !strings.Contains(err.Error(), "policy reloader") {
+			t.Fatalf("waitForBackgroundRunner() error = %q, want runner name", err)
+		}
+	})
+}
+
 func TestBuildAuthorization_ReloadLifecycle(t *testing.T) {
 	policyFile := filepath.Join(t.TempDir(), "policy.yaml")
 	policy := []byte("version: v1\nwebhook_rules: []\nsync_rules: []\n")
@@ -497,5 +525,128 @@ func TestSecretFetchResilienceOptions_ConvertsUnits(t *testing.T) {
 		options.MaxBackoff != 800*time.Millisecond || options.MaxAttempts != 3 ||
 		options.MaxConcurrentRequests != 16 || options.MaxQueuedRequests != 32 {
 		t.Fatalf("resilience options = %+v, want converted config", options)
+	}
+}
+
+func TestBuildWebhookSecurity_Disabled(t *testing.T) {
+	authenticator, tlsConfig, err := buildWebhookSecurity(&configs.Config{
+		Webhook: configs.WebhookConfig{AuthMode: "disabled"},
+	})
+	if err != nil {
+		t.Fatalf("buildWebhookSecurity() error = %v", err)
+	}
+	if _, ok := authenticator.(delivery.DisabledAuthenticator); !ok {
+		t.Fatalf("authenticator type = %T, want delivery.DisabledAuthenticator", authenticator)
+	}
+	if tlsConfig.MinVersion != tls.VersionTLS12 || tlsConfig.ClientAuth != tls.NoClientCert {
+		t.Fatalf("TLS config = %+v, want TLS 1.2 without client certificate", tlsConfig)
+	}
+}
+
+func TestBuildWebhookSecurity_Bearer(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("test-token\n"), 0o600); err != nil {
+		t.Fatalf("write bearer token: %v", err)
+	}
+	authenticator, tlsConfig, err := buildWebhookSecurity(&configs.Config{
+		Webhook: configs.WebhookConfig{AuthMode: "bearer", BearerTokenFile: tokenFile},
+	})
+	if err != nil {
+		t.Fatalf("buildWebhookSecurity() error = %v", err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/mutate", nil)
+	request.Header.Set("Authorization", "Bearer test-token")
+	identity, err := authenticator.Authenticate(request)
+	if err != nil {
+		t.Fatalf("Authenticate() error = %v", err)
+	}
+	if identity.Method != "bearer" || identity.Principal != "kube-apiserver" {
+		t.Fatalf("caller identity = %+v, want bearer kube-apiserver", identity)
+	}
+	if tlsConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("TLS minimum version = %d, want TLS 1.2", tlsConfig.MinVersion)
+	}
+}
+
+func TestBuildWebhookSecurity_BearerTokenFailure(t *testing.T) {
+	authenticator, tlsConfig, err := buildWebhookSecurity(&configs.Config{
+		Webhook: configs.WebhookConfig{AuthMode: "bearer", BearerTokenFile: filepath.Join(t.TempDir(), "missing")},
+	})
+	if err == nil {
+		t.Fatal("buildWebhookSecurity() error = nil, want bearer token error")
+	}
+	if authenticator != nil {
+		t.Fatalf("authenticator = %T, want nil", authenticator)
+	}
+	if tlsConfig == nil || tlsConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatal("bearer token failure must preserve the base TLS config")
+	}
+}
+
+func TestBuildWebhookSecurity_MTLS(t *testing.T) {
+	certificateFile, _ := writeTestKeyPair(t)
+	authenticator, tlsConfig, err := buildWebhookSecurity(&configs.Config{
+		Webhook: configs.WebhookConfig{
+			AuthMode:          "mtls",
+			ClientCAFile:      certificateFile,
+			AllowedPrincipals: []string{"vault-agent.test"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildWebhookSecurity() error = %v", err)
+	}
+	if _, ok := authenticator.(*delivery.MTLSAuthenticator); !ok {
+		t.Fatalf("authenticator type = %T, want *delivery.MTLSAuthenticator", authenticator)
+	}
+	if tlsConfig.MinVersion != tls.VersionTLS12 || tlsConfig.ClientAuth != tls.RequireAndVerifyClientCert || tlsConfig.ClientCAs == nil {
+		t.Fatalf("TLS config = %+v, want verified client certificate configuration", tlsConfig)
+	}
+}
+
+func TestBuildWebhookSecurity_MTLSFailures(t *testing.T) {
+	tests := []struct {
+		name string
+		path func(*testing.T) string
+	}{
+		{
+			name: "missing CA file",
+			path: func(t *testing.T) string { return filepath.Join(t.TempDir(), "missing.pem") },
+		},
+		{
+			name: "invalid CA file",
+			path: func(t *testing.T) string {
+				path := filepath.Join(t.TempDir(), "ca.pem")
+				if err := os.WriteFile(path, []byte("invalid certificate"), 0o600); err != nil {
+					t.Fatalf("write invalid CA file: %v", err)
+				}
+				return path
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			authenticator, tlsConfig, err := buildWebhookSecurity(&configs.Config{
+				Webhook: configs.WebhookConfig{AuthMode: "mtls", ClientCAFile: tt.path(t)},
+			})
+			if err == nil {
+				t.Fatal("buildWebhookSecurity() error = nil, want CA error")
+			}
+			if authenticator != nil || tlsConfig != nil {
+				t.Fatalf("buildWebhookSecurity() = (%T, %+v), want nil state", authenticator, tlsConfig)
+			}
+		})
+	}
+}
+
+func TestBuildWebhookSecurity_UnknownMode(t *testing.T) {
+	authenticator, tlsConfig, err := buildWebhookSecurity(&configs.Config{
+		Webhook: configs.WebhookConfig{AuthMode: "unknown"},
+	})
+	if err == nil {
+		t.Fatal("buildWebhookSecurity() error = nil, want unsupported mode error")
+	}
+	if authenticator != nil || tlsConfig != nil {
+		t.Fatalf("buildWebhookSecurity() = (%T, %+v), want nil state", authenticator, tlsConfig)
 	}
 }

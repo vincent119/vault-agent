@@ -155,3 +155,80 @@ func TestSafeErrorCategory_DoesNotExposeRawError(t *testing.T) {
 		t.Fatalf("safe fetch error category = %q, want secret_fetch_failed", got)
 	}
 }
+
+func TestValidAuthorizationObservation(t *testing.T) {
+	tests := []struct {
+		name        string
+		observation AuthorizationObservation
+		want        bool
+	}{
+		{
+			name: "allow matched",
+			observation: AuthorizationObservation{Surface: AuthorizationSurfaceWebhook, Decision: AuthorizationDecisionAllow,
+				Reason: AuthorizationReasonMatched},
+			want: true,
+		},
+		{
+			name: "deny no matching rule",
+			observation: AuthorizationObservation{Surface: AuthorizationSurfaceSync, Decision: AuthorizationDecisionDeny,
+				Reason: AuthorizationReasonNoMatchingRule},
+			want: true,
+		},
+		{
+			name: "deny not initialized",
+			observation: AuthorizationObservation{Surface: AuthorizationSurfaceWebhook, Decision: AuthorizationDecisionDeny,
+				Reason: AuthorizationReasonNotInitialized},
+			want: true,
+		},
+		{
+			name: "bypass disabled",
+			observation: AuthorizationObservation{Surface: AuthorizationSurfaceSync, Decision: AuthorizationDecisionBypass,
+				Reason: AuthorizationReasonDisabled},
+			want: true,
+		},
+		{
+			name: "invalid surface",
+			observation: AuthorizationObservation{Surface: AuthorizationSurface("unknown"), Decision: AuthorizationDecisionAllow,
+				Reason: AuthorizationReasonMatched},
+		},
+		{
+			name: "invalid pair",
+			observation: AuthorizationObservation{Surface: AuthorizationSurfaceWebhook, Decision: AuthorizationDecisionAllow,
+				Reason: AuthorizationReasonDisabled},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := validAuthorizationObservation(tt.observation); got != tt.want {
+				t.Fatalf("validAuthorizationObservation(%+v) = %v, want %v", tt.observation, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSafeErrorCategory_AllFixedCategories(t *testing.T) {
+	tests := []struct {
+		err  error
+		want string
+	}{
+		{err: ErrAuthorizationNotInitialized, want: "authorization_not_initialized"},
+		{err: ErrAuthorizationDenied, want: "authorization_denied"},
+		{err: ErrInvalidSecretReference, want: "invalid_secret_reference"},
+		{err: ErrUnknownBackend, want: "unknown_backend"},
+		{err: domain.ErrSecretNotFound, want: "secret_not_found"},
+		{err: domain.ErrSecretFetchFailed, want: "secret_fetch_failed"},
+		{err: errors.New("unknown"), want: "operation_failed"},
+	}
+	for _, tt := range tests {
+		if got := SafeErrorCategory(tt.err); got != tt.want {
+			t.Fatalf("SafeErrorCategory(%v) = %q, want %q", tt.err, got, tt.want)
+		}
+	}
+}
+
+func TestAuthorizationRecorder_NilRecorderIsSafe(t *testing.T) {
+	var recorder *prometheusAuthorizationDecisionRecorder
+	recorder.Record(context.Background(), AuthorizationObservation{})
+	recordAuthorization(context.Background(), AuthorizationOptions{}, AuthorizationObservation{})
+}

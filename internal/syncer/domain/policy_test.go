@@ -279,3 +279,222 @@ func TestReloadablePolicyAuthorizer_ConcurrentPublishAndAuthorize(t *testing.T) 
 	}
 	workers.Wait()
 }
+
+func validTestPolicy() *Policy {
+	return &Policy{
+		Version: "v1",
+		WebhookRules: []PolicyRule{{
+			ID:              "webhook",
+			Namespaces:      []string{"team-a"},
+			ServiceAccounts: []string{"app"},
+			Resources:       []ResourceRule{{Backend: "vault", PathPrefixes: []string{"teams/team-a"}}},
+		}},
+	}
+}
+
+func TestPolicyValidate_RejectsInvalidSecurityBoundaries(t *testing.T) {
+	tests := []struct {
+		name      string
+		mutate    func(*Policy) *Policy
+		wantError string
+	}{
+		{name: "nil policy", mutate: func(*Policy) *Policy { return nil }, wantError: "policy version must be v1"},
+		{
+			name: "invalid version with source",
+			mutate: func(policy *Policy) *Policy {
+				policy.Version = "v2"
+				policy.sourceFile = "policy.yaml"
+				return policy
+			},
+			wantError: "policy.yaml: policy version must be v1",
+		},
+		{
+			name: "empty rule ID",
+			mutate: func(policy *Policy) *Policy {
+				policy.WebhookRules[0].ID = ""
+				return policy
+			},
+			wantError: "policy rule ID must not be empty",
+		},
+		{
+			name: "missing namespace",
+			mutate: func(policy *Policy) *Policy {
+				policy.WebhookRules[0].Namespaces = nil
+				return policy
+			},
+			wantError: "must define a namespace",
+		},
+		{
+			name: "empty namespace glob",
+			mutate: func(policy *Policy) *Policy {
+				policy.WebhookRules[0].Namespaces = nil
+				policy.WebhookRules[0].NamespaceGlobs = []string{""}
+				return policy
+			},
+			wantError: "invalid namespace glob",
+		},
+		{
+			name: "unsafe namespace glob",
+			mutate: func(policy *Policy) *Policy {
+				policy.WebhookRules[0].Namespaces = nil
+				policy.WebhookRules[0].NamespaceGlobs = []string{"team/[ab]"}
+				return policy
+			},
+			wantError: "invalid namespace glob",
+		},
+		{
+			name: "missing resources",
+			mutate: func(policy *Policy) *Policy {
+				policy.WebhookRules[0].Resources = nil
+				return policy
+			},
+			wantError: "must define resources",
+		},
+		{
+			name: "invalid backend",
+			mutate: func(policy *Policy) *Policy {
+				policy.WebhookRules[0].Resources[0].Backend = "gcp"
+				return policy
+			},
+			wantError: "invalid backend",
+		},
+		{
+			name: "missing path rule",
+			mutate: func(policy *Policy) *Policy {
+				policy.WebhookRules[0].Resources[0].PathPrefixes = nil
+				return policy
+			},
+			wantError: "must define a path rule",
+		},
+		{
+			name: "template missing namespace placeholder",
+			mutate: func(policy *Policy) *Policy {
+				policy.WebhookRules[0].Resources[0].PathPrefixes = nil
+				policy.WebhookRules[0].Resources[0].PathPrefixTemplates = []string{"teams/static"}
+				return policy
+			},
+			wantError: "invalid path template",
+		},
+		{
+			name: "template contains unknown placeholder",
+			mutate: func(policy *Policy) *Policy {
+				policy.WebhookRules[0].Resources[0].PathPrefixes = nil
+				policy.WebhookRules[0].Resources[0].PathPrefixTemplates = []string{"teams/{{namespace}}/{{serviceaccount}}"}
+				return policy
+			},
+			wantError: "invalid path template",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := tt.mutate(validTestPolicy())
+			err := policy.Validate()
+			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("Validate() error = %v, want substring %q", err, tt.wantError)
+			}
+		})
+	}
+}
+
+func TestKeysAllowed(t *testing.T) {
+	tests := []struct {
+		name      string
+		allowed   []string
+		requested []string
+		want      bool
+	}{
+		{name: "unrestricted", requested: []string{"password"}, want: true},
+		{name: "restricted without requested keys", allowed: []string{"password"}, want: false},
+		{name: "single allowed key", allowed: []string{"username", "password"}, requested: []string{"password"}, want: true},
+		{name: "all requested keys allowed", allowed: []string{"username", "password"}, requested: []string{"username", "password"}, want: true},
+		{name: "one requested key denied", allowed: []string{"username"}, requested: []string{"username", "password"}, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := keysAllowed(tt.allowed, tt.requested); got != tt.want {
+				t.Fatalf("keysAllowed(%v, %v) = %v, want %v", tt.allowed, tt.requested, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPathAllowed_SecurityBoundaries(t *testing.T) {
+	tests := []struct {
+		name      string
+		backend   string
+		prefix    string
+		requested string
+		want      bool
+	}{
+		{name: "vault exact path", backend: "vault", prefix: "teams/team-a/", requested: "teams/team-a", want: true},
+		{name: "vault child path", backend: "vault", prefix: "teams/team-a", requested: "teams/team-a/database", want: true},
+		{name: "vault absolute prefix", backend: "vault", prefix: "/teams/team-a", requested: "teams/team-a", want: false},
+		{name: "vault empty segment", backend: "vault", prefix: "teams//team-a", requested: "teams/team-a", want: false},
+		{name: "vault dot segment", backend: "vault", prefix: "teams/./team-a", requested: "teams/team-a", want: false},
+		{name: "vault control character", backend: "vault", prefix: "teams/team-a", requested: "teams/team-a\n/database", want: false},
+		{name: "aws exact path", backend: "aws", prefix: "teams/team-a/", requested: " teams/team-a ", want: true},
+		{name: "aws child path", backend: "aws", prefix: "teams/team-a", requested: "teams/team-a/database", want: true},
+		{name: "aws similar prefix", backend: "aws", prefix: "teams/team-a", requested: "teams/team-ab", want: false},
+		{name: "aws empty prefix", backend: "aws", prefix: " ", requested: "teams/team-a", want: false},
+		{name: "aws empty path", backend: "aws", prefix: "teams/team-a", requested: " ", want: false},
+		{name: "aws control character", backend: "aws", prefix: "teams/team-a", requested: "teams/team-a\t/database", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := pathAllowed(tt.backend, tt.prefix, tt.requested); got != tt.want {
+				t.Fatalf("pathAllowed(%q, %q, %q) = %v, want %v", tt.backend, tt.prefix, tt.requested, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAuthorizer_DeniesMismatchedIdentityAndResource(t *testing.T) {
+	policy := validTestPolicy()
+	authorizer := NewPolicyAuthorizer(policy)
+	tests := []struct {
+		name     string
+		identity WorkloadIdentity
+		ref      SecretRef
+	}{
+		{name: "namespace mismatch", identity: WorkloadIdentity{Namespace: "team-b", ServiceAccount: "app"}, ref: SecretRef{Backend: "vault", Path: "teams/team-a"}},
+		{name: "service account mismatch", identity: WorkloadIdentity{Namespace: "team-a", ServiceAccount: "other"}, ref: SecretRef{Backend: "vault", Path: "teams/team-a"}},
+		{name: "backend mismatch", identity: WorkloadIdentity{Namespace: "team-a", ServiceAccount: "app"}, ref: SecretRef{Backend: "aws", Path: "teams/team-a"}},
+		{name: "key mismatch", identity: WorkloadIdentity{Namespace: "team-a", ServiceAccount: "app"}, ref: SecretRef{Backend: "vault", Path: "teams/team-a", Keys: []string{"password"}}},
+	}
+	policy.WebhookRules[0].Resources[0].Keys = []string{"username"}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			decision := authorizer.AuthorizeWebhook(tt.identity, tt.ref)
+			if decision.Allowed || decision.Reason != "no_matching_rule" {
+				t.Fatalf("AuthorizeWebhook() decision = %+v, want deny", decision)
+			}
+		})
+	}
+}
+
+func TestReloadablePolicyAuthorizer_Uninitialized(t *testing.T) {
+	var nilAuthorizer *ReloadablePolicyAuthorizer
+	emptyAuthorizer := &ReloadablePolicyAuthorizer{}
+	for name, authorizer := range map[string]*ReloadablePolicyAuthorizer{
+		"nil":   nilAuthorizer,
+		"empty": emptyAuthorizer,
+	} {
+		t.Run(name, func(t *testing.T) {
+			webhookDecision := authorizer.AuthorizeWebhook(WorkloadIdentity{}, SecretRef{})
+			if webhookDecision.Allowed || webhookDecision.Reason != "policy authorizer is not initialized" {
+				t.Fatalf("AuthorizeWebhook() decision = %+v, want uninitialized deny", webhookDecision)
+			}
+			syncDecision := authorizer.AuthorizeSync("team-a", SecretRef{})
+			if syncDecision.Allowed || syncDecision.Reason != "policy authorizer is not initialized" {
+				t.Fatalf("AuthorizeSync() decision = %+v, want uninitialized deny", syncDecision)
+			}
+		})
+	}
+	if generation := emptyAuthorizer.Generation(); generation != 0 {
+		t.Fatalf("Generation() = %d, want 0", generation)
+	}
+}

@@ -86,3 +86,40 @@ func TestSecurityRejectLogFields_RedactSensitiveMarkers(t *testing.T) {
 		}
 	}
 }
+
+func TestValidAdmissionContractDenyReason(t *testing.T) {
+	validReasons := []AdmissionSecurityReason{
+		AdmissionSecurityReasonDecodeFailed,
+		AdmissionSecurityReasonInvalidTypeMeta,
+		AdmissionSecurityReasonMissingRequestFields,
+		AdmissionSecurityReasonInvalidResource,
+		AdmissionSecurityReasonInvalidKind,
+		AdmissionSecurityReasonInvalidOperation,
+		AdmissionSecurityReasonMissingNamespace,
+		AdmissionSecurityReasonInvalidObject,
+		AdmissionSecurityReasonNamespaceMismatch,
+	}
+	for _, reason := range validReasons {
+		if !validAdmissionContractDenyReason(reason) {
+			t.Fatalf("validAdmissionContractDenyReason(%q) = false, want true", reason)
+		}
+		observation := AdmissionSecurityObservation{
+			Gate:     AdmissionSecurityGateAdmissionContract,
+			Decision: AdmissionSecurityDecisionDeny,
+			Reason:   reason,
+		}
+		if !validAdmissionSecurityObservation(observation) {
+			t.Fatalf("validAdmissionSecurityObservation(%+v) = false, want true", observation)
+		}
+	}
+
+	if validAdmissionContractDenyReason(AdmissionSecurityReason("unknown")) {
+		t.Fatal("unknown admission contract deny reason must be rejected")
+	}
+}
+
+func TestSecurityRecorder_NilRecorderIsSafe(t *testing.T) {
+	var recorder *prometheusAdmissionSecurityRecorder
+	recorder.Record(context.Background(), AdmissionSecurityObservation{})
+	recordAdmissionSecurity(context.Background(), nil, AdmissionSecurityObservation{})
+}
