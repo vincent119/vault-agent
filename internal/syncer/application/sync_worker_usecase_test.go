@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -25,9 +26,10 @@ import (
 
 // syncMockFetcher 是 domain.SecretFetcher 的測試替身（避免與 mutate test 的 mockFetcher 衝突）。
 type syncMockFetcher struct {
-	data  map[string]string
-	err   error
-	calls int
+	data    map[string]string
+	err     error
+	calls   int
+	onFetch func()
 }
 
 func counterValue(t *testing.T, counter prometheus.Counter) float64 {
@@ -41,11 +43,15 @@ func counterValue(t *testing.T, counter prometheus.Counter) float64 {
 
 func (s *syncMockFetcher) FetchSecret(_ context.Context, _ string, _ []string) (map[string]string, error) {
 	s.calls++
+	if s.onFetch != nil {
+		s.onFetch()
+	}
 	return s.data, s.err
 }
 
 func TestSyncWorker_UnauthorizedReferenceDoesNotFetchOrUpdate(t *testing.T) {
 	fetcher := &syncMockFetcher{data: map[string]string{"KEY": "value"}}
+	recorder := &recordingAuthorizationRecorder{}
 	repo := &mockK8sRepo{secrets: []corev1.Secret{{ObjectMeta: metav1.ObjectMeta{
 		Name: "secret", Namespace: "team-a", Annotations: map[string]string{
 			domain.AnnotationPath: "teams/team-b/db", domain.AnnotationBackend: "vault",
@@ -55,10 +61,74 @@ func TestSyncWorker_UnauthorizedReferenceDoesNotFetchOrUpdate(t *testing.T) {
 		ID: "team-a", Namespaces: []string{"team-a"}, Resources: []domain.ResourceRule{{Backend: "vault", PathPrefixes: []string{"teams/team-a/"}}},
 	}}}
 	w := NewSyncWorkerUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, repo, "", time.Second,
-		AuthorizationOptions{Enabled: true, Authorizer: domain.NewPolicyAuthorizer(policy)})
+		AuthorizationOptions{Enabled: true, Authorizer: domain.NewPolicyAuthorizer(policy), Recorder: recorder})
 	w.syncOnce(context.Background())
 	if fetcher.calls != 0 || repo.getCalls != 0 || len(repo.updated) != 0 {
 		t.Fatalf("unauthorized sync must not fetch, get, or update: fetch=%d get=%d update=%d", fetcher.calls, repo.getCalls, len(repo.updated))
+	}
+	if len(recorder.observations) != 1 || recorder.observations[0].Decision != AuthorizationDecisionDeny {
+		t.Fatalf("authorization observations = %+v, want one denial", recorder.observations)
+	}
+}
+
+func TestSyncWorker_AuthorizationObservationOrderAndControlStates(t *testing.T) {
+	secret := managedSecret("teams/team-a/database", "1")
+	secret.Namespace = "team-a"
+	policy := &domain.Policy{Version: "v1", SyncRules: []domain.PolicyRule{{
+		ID: "allow", Namespaces: []string{"team-a"},
+		Resources: []domain.ResourceRule{{Backend: "vault", PathPrefixes: []string{"teams/team-a/"}}},
+	}}}
+
+	t.Run("allow is recorded before fetch", func(t *testing.T) {
+		events := []string{}
+		recorder := &recordingAuthorizationRecorder{events: &events}
+		fetcher := &syncMockFetcher{data: map[string]string{"KEY": "value"}, onFetch: func() { events = append(events, "fetch") }}
+		repo := &mockK8sRepo{}
+		worker := NewSyncWorkerUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, repo, "", time.Second,
+			AuthorizationOptions{Enabled: true, Authorizer: domain.NewPolicyAuthorizer(policy), Recorder: recorder})
+		if err := worker.syncSecret(context.Background(), secret.DeepCopy()); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(events, []string{"authorization", "fetch"}) {
+			t.Fatalf("event order = %v, want authorization before fetch", events)
+		}
+	})
+
+	t.Run("nil authorizer denies without fetch", func(t *testing.T) {
+		recorder := &recordingAuthorizationRecorder{}
+		fetcher := &syncMockFetcher{}
+		worker := NewSyncWorkerUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, &mockK8sRepo{}, "", time.Second,
+			AuthorizationOptions{Enabled: true, Recorder: recorder})
+		err := worker.syncSecret(context.Background(), secret.DeepCopy())
+		if !errors.Is(err, ErrAuthorizationNotInitialized) || fetcher.calls != 0 {
+			t.Fatalf("syncSecret() error/fetch calls = %v/%d, want not initialized/0", err, fetcher.calls)
+		}
+		if len(recorder.observations) != 1 || recorder.observations[0].Reason != AuthorizationReasonNotInitialized {
+			t.Fatalf("authorization observations = %+v, want one not_initialized denial", recorder.observations)
+		}
+	})
+
+	t.Run("disabled authorization records bypass", func(t *testing.T) {
+		recorder := &recordingAuthorizationRecorder{}
+		fetcher := &syncMockFetcher{data: map[string]string{"KEY": "value"}}
+		worker := NewSyncWorkerUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, &mockK8sRepo{}, "", time.Second,
+			AuthorizationOptions{Recorder: recorder})
+		if err := worker.syncSecret(context.Background(), secret.DeepCopy()); err != nil {
+			t.Fatal(err)
+		}
+		if len(recorder.observations) != 1 || recorder.observations[0].Decision != AuthorizationDecisionBypass {
+			t.Fatalf("authorization observations = %+v, want one bypass", recorder.observations)
+		}
+	})
+}
+
+func TestSyncSecret_RedactsRawFetchError(t *testing.T) {
+	marker := "customer/production/database"
+	fetcher := &syncMockFetcher{err: errors.New(marker)}
+	worker := NewSyncWorkerUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, &mockK8sRepo{}, "", time.Second)
+	err := worker.syncSecret(context.Background(), managedSecret(marker, "1"))
+	if !errors.Is(err, domain.ErrSecretFetchFailed) || strings.Contains(err.Error(), marker) {
+		t.Fatalf("syncSecret() error = %v, want redacted secret fetch failure", err)
 	}
 }
 

@@ -319,7 +319,7 @@ func TestBuildAuthorization_ReloadLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildAuthorization() error = %v", err)
 	}
-	if !options.Enabled || options.Authorizer == nil {
+	if !options.Enabled || options.Authorizer == nil || options.Recorder == nil {
 		t.Fatal("enabled authorization must provide an authorizer")
 	}
 	if _, ok := options.Authorizer.(*domain.ReloadablePolicyAuthorizer); !ok {
@@ -338,6 +338,16 @@ func TestBuildAuthorization_ReloadLifecycle(t *testing.T) {
 	}
 	if !options.Enabled || options.Authorizer == nil || reloader != nil {
 		t.Fatal("zero reload interval must keep startup authorization and disable the reloader")
+	}
+}
+
+func TestBuildAuthorization_DisabledStillProvidesRecorder(t *testing.T) {
+	options, reloader, err := buildAuthorization(configs.AuthorizationConfig{})
+	if err != nil {
+		t.Fatalf("buildAuthorization() error = %v", err)
+	}
+	if options.Enabled || options.Authorizer != nil || options.Recorder == nil || reloader != nil {
+		t.Fatal("disabled authorization must provide only the decision recorder")
 	}
 }
 

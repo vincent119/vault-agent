@@ -96,11 +96,20 @@ kubectl apply --dry-run=server -k deployments/kustomize/overlays/prod
 2. 確認 control plane 可為 Admission Webhook 配置 client certificate 或 bearer token。
 3. 將 client CA 或 bearer token 以 Kubernetes Secret 掛載，禁止提交 credential literal。
 4. Kubernetes deployment 預設使用 `AUTHORIZATION_POLICY_DIR=/app/policy` 載入 ConfigMap 內的多個 policy YAML，並以 `AUTHORIZATION_RELOAD_INTERVAL_SECONDS=30` 定期重載；若改用 `authorization.policy_file`，不得同時設定 `policy_dir`。
-5. 為每個受管 namespace 建立 RoleBinding，只授予 vault-agent 對 Secret 的 `list`、`update`。
-6. 驗證 `/mutate` 使用 `443 -> 8443`，probe 與 metrics 使用 operations port `8081`。
-7. 依上方兩階段程序確認2個ready endpoints，再把failure policy切為`Fail`。
-8. 完成合法與拒絕案例後才啟用 Webhook；平台無法提供 caller credential 時維持 disabled，不得退回匿名模式。
-9. 確認 `/readyz` 啟動時先為 `503`，兩個 listeners 完成後為 `200`，收到 termination signal 後回到 `503`；`/healthz` 在 process 存活期間維持 `200`。
+5. `AUTHORIZATION_AUDIT_ENABLED` 與 `AUTHORIZATION_AUDIT_INCLUDE_IDENTITY` 預設皆為 `false`。若啟用 identity audit，必須先確認集中式日誌的存取控制、保存期限與容量，且不得以 pipeline 補入 secret path、keys、RuleID 或 raw error。
+6. 為每個受管 namespace 建立 RoleBinding，只授予 vault-agent 對 Secret 的 `list`、`update`。
+7. 驗證 `/mutate` 使用 `443 -> 8443`，probe 與 metrics 使用 operations port `8081`。
+
+授權決策可用下列低基數查詢觀察，不需啟用 audit：
+
+```promql
+sum by (surface, decision, reason, backend) (
+  rate(vault_agent_authorization_decisions_total[5m])
+)
+```
+8. 依上方兩階段程序確認2個ready endpoints，再把failure policy切為`Fail`。
+9. 完成合法與拒絕案例後才啟用 Webhook；平台無法提供 caller credential 時維持 disabled，不得退回匿名模式。
+10. 確認 `/readyz` 啟動時先為 `503`，兩個 listeners 完成後為 `200`，收到 termination signal 後回到 `503`；`/healthz` 在 process 存活期間維持 `200`。
 
 ## Policy hot reload 維運
 

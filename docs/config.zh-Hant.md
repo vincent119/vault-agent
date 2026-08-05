@@ -96,6 +96,12 @@ Vault KV v2 設定與認證（二擇一）：
 - `authorization.policy_file`：單一 policy YAML
 - `authorization.policy_dir`：多檔 policy 目錄，與 `policy_file` 二擇一
 - `authorization.reload_interval_seconds`：policy 重載輪詢秒數，預設 `30`；設為 `0` 時停用 hot reload，僅在啟動時載入；負數會使設定驗證失敗
+- `authorization.audit.enabled`：是否輸出結構化授權決策 audit，預設 `false`
+- `authorization.audit.include_identity`：是否在 audit 加入 namespace 與可用的 ServiceAccount，預設 `false`；只能在 audit 啟用時設為 `true`
+
+授權結果固定記錄於 `vault_agent_authorization_decisions_total{surface,decision,reason,backend}`。固定 taxonomy 只會建立 24 組 series：兩個 surface、四組合法 decision/reason、三個正規化 backend。Metrics 不包含 namespace、ServiceAccount、path、keys、RuleID、resource name、UID 或 error text。
+
+Audit 啟用但未啟用 identity 時，只輸出 `surface`、`decision`、`reason`、`backend`。啟用 identity 後，Webhook 可增加 namespace 與 ServiceAccount，Sync 只增加 namespace。任何模式都不輸出 secret path、keys、RuleID、policy fingerprint、credential 或 raw backend error。Identity audit 會增加日誌量與個資／租戶識別資料，部署環境必須另外設定 retention 與最小讀取權限。
 
 Kubernetes deployment 預設將 policy ConfigMap 唯讀掛載至 `/app/policy`，並以 `AUTHORIZATION_POLICY_DIR=/app/policy` 啟用多檔載入。ConfigMap 中每個 `.yaml` 或 `.yml` key 會成為目錄內的獨立 policy 檔案。掛載使用目錄而非 `subPath`，讓 kubelet 能更新 projected volume。
 

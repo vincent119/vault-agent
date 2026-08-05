@@ -4,6 +4,7 @@ package application
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -55,43 +56,64 @@ func (uc *MutateUseCase) Execute(ctx context.Context, req *admissionv1.Admission
 
 	ref, err := domain.ParseSecretRef(annotations)
 	if err != nil {
-		return nil, fmt.Errorf("parse secret ref: %w", err)
+		return nil, fmt.Errorf("%w", ErrInvalidSecretReference)
 	}
 	if ref == nil {
 		zlogger.DebugContext(ctx, "mutate skipped, no path")
 		return []byte("[]"), nil
 	}
+	namespace := req.Namespace
+	if namespace == "" {
+		namespace = pod.Namespace
+	}
+	serviceAccount := pod.Spec.ServiceAccountName
+	if serviceAccount == "" {
+		serviceAccount = "default"
+	}
+	observation := AuthorizationObservation{
+		Surface:        AuthorizationSurfaceWebhook,
+		Backend:        ref.Backend,
+		Namespace:      namespace,
+		ServiceAccount: serviceAccount,
+	}
 	if uc.authorization.Enabled {
 		if uc.authorization.Authorizer == nil {
-			return nil, fmt.Errorf("workload authorization is not initialized")
-		}
-		namespace := req.Namespace
-		if namespace == "" {
-			namespace = pod.Namespace
-		}
-		serviceAccount := pod.Spec.ServiceAccountName
-		if serviceAccount == "" {
-			serviceAccount = "default"
+			observation.Decision = AuthorizationDecisionDeny
+			observation.Reason = AuthorizationReasonNotInitialized
+			recordAuthorization(ctx, uc.authorization, observation)
+			return nil, ErrAuthorizationNotInitialized
 		}
 		decision := uc.authorization.Authorizer.AuthorizeWebhook(domain.WorkloadIdentity{
 			Namespace:      namespace,
 			ServiceAccount: serviceAccount,
 		}, *ref)
 		if !decision.Allowed {
-			return nil, fmt.Errorf("workload is not authorized to read the requested secret: %s", decision.Reason)
+			observation.Decision = AuthorizationDecisionDeny
+			observation.Reason = AuthorizationReasonNoMatchingRule
+			recordAuthorization(ctx, uc.authorization, observation)
+			return nil, ErrAuthorizationDenied
 		}
+		observation.Decision = AuthorizationDecisionAllow
+		observation.Reason = AuthorizationReasonMatched
+	} else {
+		observation.Decision = AuthorizationDecisionBypass
+		observation.Reason = AuthorizationReasonDisabled
 	}
+	recordAuthorization(ctx, uc.authorization, observation)
 
 	fetcher, ok := uc.fetchers[ref.Backend]
 	if !ok {
-		return nil, fmt.Errorf("unknown backend: %s", ref.Backend)
+		return nil, ErrUnknownBackend
 	}
 
 	timer := prometheus.NewTimer(metrics.SecretFetchDuration.WithLabelValues(ref.Backend))
 	data, fetchErr := fetcher.FetchSecret(ctx, ref.Path, ref.Keys)
 	timer.ObserveDuration()
 	if fetchErr != nil {
-		return nil, fmt.Errorf("fetch secret (backend=%s path=%s): %w", ref.Backend, ref.Path, fetchErr)
+		if errors.Is(fetchErr, domain.ErrSecretNotFound) {
+			return nil, domain.ErrSecretNotFound
+		}
+		return nil, domain.ErrSecretFetchFailed
 	}
 
 	patches, err := buildEnvPatches(pod.Spec.Containers, data)
@@ -105,7 +127,6 @@ func (uc *MutateUseCase) Execute(ctx context.Context, req *admissionv1.Admission
 	}
 	zlogger.InfoContext(ctx, "mutate applied",
 		zlogger.String("backend", ref.Backend),
-		zlogger.String("path", ref.Path),
 		zlogger.Int("containers", len(pod.Spec.Containers)),
 	)
 	return patchBytes, nil

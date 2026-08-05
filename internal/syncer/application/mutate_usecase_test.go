@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -16,24 +17,29 @@ import (
 
 // mockFetcher 是 domain.SecretFetcher 的測試替身。
 type mockFetcher struct {
-	data  map[string]string
-	err   error
-	calls int
+	data    map[string]string
+	err     error
+	calls   int
+	onFetch func()
 }
 
 func (m *mockFetcher) FetchSecret(_ context.Context, _ string, _ []string) (map[string]string, error) {
 	m.calls++
+	if m.onFetch != nil {
+		m.onFetch()
+	}
 	return m.data, m.err
 }
 
 func TestMutateUseCase_UnauthorizedPathDoesNotFetch(t *testing.T) {
 	fetcher := &mockFetcher{data: map[string]string{"KEY": "value"}}
+	recorder := &recordingAuthorizationRecorder{}
 	policy := &domain.Policy{Version: "v1", WebhookRules: []domain.PolicyRule{{
 		ID: "team-a", Namespaces: []string{"team-a"}, ServiceAccounts: []string{"app"},
 		Resources: []domain.ResourceRule{{Backend: "vault", PathPrefixes: []string{"teams/team-a/"}}},
 	}}}
 	uc := NewMutateUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, AuthorizationOptions{
-		Enabled: true, Authorizer: domain.NewPolicyAuthorizer(policy),
+		Enabled: true, Authorizer: domain.NewPolicyAuthorizer(policy), Recorder: recorder,
 	})
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Annotations: map[string]string{
 		domain.AnnotationInject: "true", domain.AnnotationPath: "teams/team-b/db",
@@ -44,11 +50,15 @@ func TestMutateUseCase_UnauthorizedPathDoesNotFetch(t *testing.T) {
 	if fetcher.calls != 0 {
 		t.Fatalf("unauthorized request must not fetch, calls=%d", fetcher.calls)
 	}
+	if len(recorder.observations) != 1 || recorder.observations[0].Decision != AuthorizationDecisionDeny || recorder.observations[0].Reason != AuthorizationReasonNoMatchingRule {
+		t.Fatalf("authorization observations = %+v, want one no_matching_rule denial", recorder.observations)
+	}
 }
 
 func TestMutateUseCase_AuthorizationDisabledBypassesPolicyOnly(t *testing.T) {
 	fetcher := &mockFetcher{data: map[string]string{"KEY": "value"}}
-	uc := NewMutateUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, AuthorizationOptions{Enabled: false})
+	recorder := &recordingAuthorizationRecorder{}
+	uc := NewMutateUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, AuthorizationOptions{Enabled: false, Recorder: recorder})
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Annotations: map[string]string{
 		domain.AnnotationInject: "true", domain.AnnotationPath: "any/path",
 	}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}}}
@@ -57,6 +67,47 @@ func TestMutateUseCase_AuthorizationDisabledBypassesPolicyOnly(t *testing.T) {
 	}
 	if fetcher.calls != 1 {
 		t.Fatalf("disabled authorization must fetch once, calls=%d", fetcher.calls)
+	}
+	if len(recorder.observations) != 1 || recorder.observations[0].Decision != AuthorizationDecisionBypass {
+		t.Fatalf("authorization observations = %+v, want one bypass", recorder.observations)
+	}
+}
+
+func TestMutateUseCase_RecordsAuthorizationBeforeFetch(t *testing.T) {
+	events := []string{}
+	recorder := &recordingAuthorizationRecorder{events: &events}
+	fetcher := &mockFetcher{data: map[string]string{"KEY": "value"}, onFetch: func() { events = append(events, "fetch") }}
+	policy := &domain.Policy{Version: "v1", WebhookRules: []domain.PolicyRule{{
+		ID: "allow", Namespaces: []string{"team-a"}, ServiceAccounts: []string{"app"},
+		Resources: []domain.ResourceRule{{Backend: "vault", PathPrefixes: []string{"teams/team-a/"}}},
+	}}}
+	uc := NewMutateUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, AuthorizationOptions{
+		Enabled: true, Authorizer: domain.NewPolicyAuthorizer(policy), Recorder: recorder,
+	})
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Annotations: map[string]string{
+		domain.AnnotationInject: "true", domain.AnnotationPath: "teams/team-a/database",
+	}}, Spec: corev1.PodSpec{ServiceAccountName: "app", Containers: []corev1.Container{{Name: "app"}}}}
+	if _, err := uc.Execute(context.Background(), podAdmissionRequest(t, pod)); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(events, []string{"authorization", "fetch"}) {
+		t.Fatalf("event order = %v, want authorization before fetch", events)
+	}
+}
+
+func TestMutateUseCase_NilAuthorizerDeniesBeforeFetch(t *testing.T) {
+	fetcher := &mockFetcher{}
+	recorder := &recordingAuthorizationRecorder{}
+	uc := NewMutateUseCase(map[string]domain.SecretFetcher{"vault": fetcher}, AuthorizationOptions{Enabled: true, Recorder: recorder})
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+		domain.AnnotationInject: "true", domain.AnnotationPath: "any/path",
+	}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}}}
+	_, err := uc.Execute(context.Background(), podAdmissionRequest(t, pod))
+	if !errors.Is(err, ErrAuthorizationNotInitialized) || fetcher.calls != 0 {
+		t.Fatalf("Execute() error/fetch calls = %v/%d, want not initialized/0", err, fetcher.calls)
+	}
+	if len(recorder.observations) != 1 || recorder.observations[0].Reason != AuthorizationReasonNotInitialized {
+		t.Fatalf("authorization observations = %+v, want one not_initialized denial", recorder.observations)
 	}
 }
 
@@ -202,8 +253,8 @@ func TestExecute_FetchErrorPropagates(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
-	if !errors.Is(err, fetchErr) {
-		t.Errorf("expected wrapped fetchErr, got: %v", err)
+	if !errors.Is(err, domain.ErrSecretFetchFailed) || errors.Is(err, fetchErr) {
+		t.Errorf("fetch error = %v, want redacted secret fetch failure", err)
 	}
 }
 
