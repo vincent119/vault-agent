@@ -1,6 +1,6 @@
 # 任務文件：golangci-lint 可重現設定與 Package Loading 診斷
 
-Status: InProgress
+Status: Complete
 
 ## Execution Context
 
@@ -57,7 +57,7 @@ Status: InProgress
 | T4 固定Makefile lint入口 | T2、T3 | Complete | mismatch/missing binary皆快速失敗 |
 | T5 建立CI lint gate與開發文件 | T4 | Complete | separate read-only workflow |
 | V1 config、version與loader驗證 | T2、T4、T5 | Complete | v2.12.2 verify、9 packages、5 linters、0 issues |
-| V2 behavior與全專案回歸 | T3至T5 | InProgress | race/vet/policy/YAML/Boundary |
+| V2 behavior與全專案回歸 | T3至T5 | Complete | race/vet/policy/YAML/Boundary與實際CI runtime |
 
 ## 實作任務
 
@@ -148,8 +148,8 @@ Status: InProgress
     - `make lint`
     - verbose output顯示repository config、9個packages可載入、5個linters且0 issues。
 
-- [ ] V2 behavior與全專案回歸
-  - Status: InProgress
+- [x] V2 behavior與全專案回歸
+  - Status: Complete
   - Boundary:
     - Allowed Changes: 僅修正本Chore直接造成的邊界內失敗，先記錄Implementation Notes
     - Forbidden: 擴張linters、修改internal/deployments/dependencies或假造CI runtime
@@ -165,7 +165,7 @@ Status: InProgress
     - `git status --short`確認`_workspace/`未納入。
     - push後只記錄實際GitHub Actions結果；本機不得代替。
 
-- [ ] 品質檢查清單
+- [x] 品質檢查清單
   - [x] go list成功列出9個packages
   - [x] 受限loader症狀與真實lint findings分開記錄
   - [x] v2 config schema verify通過
@@ -180,7 +180,7 @@ Status: InProgress
   - [x] CLI訊息為英文且不洩密
   - [x] make lint以固定版本通過
   - [x] CI lint workflow只有contents read
-  - [ ] 實際GitHub Actions lint workflow通過
+  - [x] 實際GitHub Actions lint workflow通過
   - [x] Docker publish workflow語意不變
   - [x] README與雙語開發文件一致
   - [x] Go/module/deployment無diff
@@ -221,7 +221,8 @@ rg -n "^#|^##|^###|Boundary:|Depends:|Implementation Notes|Status:" .specs/2026-
 - 2026-08-04: V1下載官方v2.12.2 darwin/arm64 archive到`/private/tmp`並以官方checksums驗證；binary built with Go 1.26.2，沒有寫入repository或系統PATH。
 - 2026-08-04: V1以v2.12.2通過config verify/path、9-package`go list`、5-linter verbose run與Makefile version guard；完整lint為0 issues。
 - 2026-08-04: V2本機全專案race tests、vet、兩種policy validation、gofmt、config/workflow YAML contracts、no-drift Boundary與`git diff --check`通過。
-- 2026-08-04: GitHub Actions runtime尚未執行，V2與整體spec維持InProgress；不得以本機workflow assertions代替push後的實際結果。
+- 2026-08-05: PR #9實際GitHub Actions已確認通過；`lint`於34秒完成，`build-and-push`於2分50秒完成。V2與整體spec改為Complete。
+- 2026-08-05: CI證據：[lint job 91946527142](https://github.com/vincent119/vault-agent/actions/runs/30895260255/job/91946527142)與[build-and-push job 91946526849](https://github.com/vincent119/vault-agent/actions/runs/30895260253/job/91946526849)皆為pass。
 - `_workspace/`不屬於本spec，不納入提交。
 
 ## 驗證結果摘要
@@ -229,7 +230,7 @@ rg -n "^#|^##|^###|Boundary:|Depends:|Implementation Notes|Status:" .specs/2026-
 - 新行為驗證: v2.12.2 config/version guard、9-package loader、5 linters、writer failure semantics與完整0-issue lint均通過。
 - baseline: 修正前verbose lint找到4個errcheck；修正後固定版本完整lint為0 issues。
 - 回歸驗證: 全專案race、vet、policy validation、format、YAML與Boundary檢查通過。
-- 剩餘風險: 實際GitHub Actions lint workflow尚未執行；action runtime與GitHub runner相容性待push後確認。
+- 剩餘風險: 本spec定義的local與CI驗收均已完成；後續只保留獨立改善項目。
 
 ## 後續改善
 
