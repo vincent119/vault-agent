@@ -30,7 +30,7 @@ func TestNewK8sRepository_InvalidKubeconfig(t *testing.T) {
 }
 
 func TestK8sRepository_GetSecret(t *testing.T) {
-	client := fake.NewSimpleClientset(&corev1.Secret{
+	client := fake.NewClientset(&corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "database"},
 		Data:       map[string][]byte{"username": []byte("app")},
 	})
@@ -54,7 +54,7 @@ func TestK8sRepository_GetSecret(t *testing.T) {
 }
 
 func TestK8sRepository_UpdateSecret(t *testing.T) {
-	client := fake.NewSimpleClientset(&corev1.Secret{
+	client := fake.NewClientset(&corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "database"},
 	})
 	repository := &K8sRepository{client: client}
@@ -84,7 +84,7 @@ func TestK8sRepository_UpdateSecret(t *testing.T) {
 }
 
 func TestK8sRepository_ListSecretsByLabel(t *testing.T) {
-	client := fake.NewSimpleClientset(
+	client := fake.NewClientset(
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "managed", Labels: map[string]string{"managed": "true"}}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "ignored", Labels: map[string]string{"managed": "false"}}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "team-b", Name: "other", Labels: map[string]string{"managed": "true"}}},
